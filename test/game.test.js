@@ -56,6 +56,8 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     for (var username of usernames) {
       await connection.execute('INSERT INTO users (username, user_role, password_hash, user_registred, is_active) VALUES (?, ?, ?, NOW(), 1)', [username, 'user', hash]);
     }
+    var firstUserId = (await connection.execute('SELECT id FROM users WHERE username = ?', [usernames[0]]))[0][0].id;
+    await connection.execute('INSERT INTO player_profiles (user_id, player_color) VALUES (?, ?)', [firstUserId, '#123ABC']);
     server = http.createServer(app);
     ioServer = attachGameSocket(server);
     await new Promise(resolve => server.listen(0, resolve));
@@ -81,6 +83,7 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     assert.match(created.roomId, /^[a-f0-9]{8}$/);
     assert.equal(created.players[0].username, usernames[0]);
     assert.equal(created.players[0].y, 10, 'room start positions use distance above the ground');
+    assert.equal(created.players[0].playerColor, '#123ABC');
 
     var second = await loginAndConnect(usernames[1]);
     var joinedEvent = waitForEvent(first.socket, 'room:players');
@@ -98,6 +101,7 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     assert.equal(updated.players.some(player => player.username === 'forged-name'), false);
     assert.equal(updated.players.find(player => player.username === usernames[1]).x, 222);
     assert.equal(updated.players.find(player => player.username === usernames[1]).y, 120);
+    assert.equal(updated.players.find(player => player.username === usernames[1]).playerColor, '#00FFFF');
 
     var other = await loginAndConnect(usernames[9]);
     var otherRoom = await emit(other.socket, 'room:create', {});
@@ -112,6 +116,23 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     var ninth = await loginAndConnect(usernames[8]);
     var full = await emit(ninth.socket, 'room:join', { roomId: created.roomId });
     assert.match(full.error, /Room is full/);
+
+    await connection.execute('UPDATE player_profiles SET player_color = ? WHERE user_id = ?', ['#A0B1C2', firstUserId]);
+    var reconnectEvent = new Promise(resolve => first.socket.once('disconnect', resolve));
+    first.socket.disconnect();
+    await reconnectEvent;
+    var cleanupDeadline = Date.now() + 3000;
+    do {
+      storedRooms = (await connection.execute('SELECT multiplayer_sessions FROM player_progress WHERE user_id = ?', [firstUserId]))[0][0].multiplayer_sessions;
+      if (!storedRooms.length) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    } while (Date.now() < cleanupDeadline);
+    assert.deepEqual(storedRooms, []);
+    var reconnectedSocket = await connectSocket(base, first.cookie);
+    clients.push(reconnectedSocket);
+    first.socket = reconnectedSocket;
+    var rejoined = await emit(reconnectedSocket, 'room:create', {});
+    assert.equal(rejoined.players[0].playerColor, '#A0B1C2');
 
     var disconnectPromise = new Promise(resolve => first.socket.once('disconnect', resolve));
     await fetch(base + '/api/auth/logout', { method: 'POST', headers: { cookie: first.cookie } });

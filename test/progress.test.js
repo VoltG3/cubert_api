@@ -5,19 +5,17 @@ var app = require('../app');
 var pool = require('../db');
 
 test('progress is authenticated, persisted and isolated per user', async function() {
-  var connection = await pool.getConnection();
-  var originalExecute = pool.execute;
   var server;
   var cookies = [];
+  var userIds = [];
   var base;
   try {
-    await connection.beginTransaction();
-    pool.execute = connection.execute.bind(connection);
     var salt = crypto.randomBytes(16);
     var hash = 'scrypt$' + salt.toString('hex') + '$' + crypto.scryptSync('progress-password', salt, 64).toString('hex');
     var usernames = ['progress-' + crypto.randomBytes(10).toString('hex'), 'progress-' + crypto.randomBytes(10).toString('hex')];
     for (var username of usernames) {
-      await connection.execute('INSERT INTO users (username, user_role, password_hash, user_registred, is_active) VALUES (?, ?, ?, NOW(), 1)', [username, 'user', hash]);
+      var inserted = (await pool.execute('INSERT INTO users (username, user_role, password_hash, user_registred, is_active) VALUES (?, ?, ?, NOW(), 1)', [username, 'user', hash]))[0];
+      userIds.push(inserted.insertId);
     }
     server = app.listen(0);
     await new Promise(resolve => server.once('listening', resolve));
@@ -50,21 +48,21 @@ test('progress is authenticated, persisted and isolated per user', async functio
     var initial = await first.json();
     assert.equal(initial.coins, 0);
     assert.deepEqual(initial.player_inventory, []);
-    assert.deepEqual(initial.player_equpement, {});
+    assert.deepEqual(initial.player_equpement, { weapon: 'fist', hat: 'none' });
     assert.deepEqual(initial.player_missions, {});
     assert.deepEqual(initial.multiplayer_sessions, []);
 
     var saved = await fetch(base + '/api/game/progress', {
       method: 'PUT',
       headers: { cookie: firstCookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ coins: 321, player_inventory: [{ id: 'bubble' }], player_equpement: { hat: 'blue' }, player_missions: { completed: ['first-run'] } })
+      body: JSON.stringify({ player_equpement: { weapon: 'fist', hat: 'none' } })
     });
     assert.equal(saved.status, 200);
     var savedProgress = await saved.json();
-    assert.equal(savedProgress.coins, 321);
-    assert.deepEqual(savedProgress.player_inventory, [{ id: 'bubble' }]);
-    assert.deepEqual(savedProgress.player_equpement, { hat: 'blue' });
-    assert.deepEqual(savedProgress.player_missions, { completed: ['first-run'] });
+    assert.equal(savedProgress.coins, 0);
+    assert.deepEqual(savedProgress.player_inventory, []);
+    assert.deepEqual(savedProgress.player_equpement, { weapon: 'fist', hat: 'none' });
+    assert.deepEqual(savedProgress.player_missions, {});
 
     var second = await fetch(base + '/api/game/progress', { headers: { cookie: secondCookie } });
     var secondProgress = await second.json();
@@ -76,7 +74,19 @@ test('progress is authenticated, persisted and isolated per user', async functio
       body: JSON.stringify({ coins: -1 })
     });
     assert.equal(invalidCoins.status, 400);
-    assert.equal((await invalidCoins.json()).error, 'Coin count is invalid.');
+    assert.equal((await invalidCoins.json()).error, 'Wallet, inventory, and mission progress are server-managed.');
+    var forgedInventory = await fetch(base + '/api/game/progress', {
+      method: 'PUT',
+      headers: { cookie: firstCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ player_inventory: ['ray'] })
+    });
+    assert.equal(forgedInventory.status, 400);
+    var forgedEquipment = await fetch(base + '/api/game/progress', {
+      method: 'PUT',
+      headers: { cookie: firstCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ player_equpement: { weapon: 'ray' } })
+    });
+    assert.equal(forgedEquipment.status, 403);
     assert.equal((await fetch(base + '/api/game/progress', {
       method: 'PUT',
       headers: { cookie: firstCookie, 'content-type': 'application/json' },
@@ -91,9 +101,7 @@ test('progress is authenticated, persisted and isolated per user', async functio
       for (var cookie of cookies) await fetch(base + '/api/auth/logout', { method: 'POST', headers: { cookie: cookie } }).catch(function() {});
     }
     if (server) await new Promise(resolve => server.close(resolve));
-    pool.execute = originalExecute;
-    await connection.rollback();
-    connection.release();
+    for (var userId of userIds) await pool.execute('DELETE FROM users WHERE id = ?', [userId]);
     await pool.end();
   }
 });

@@ -40,7 +40,7 @@ function attachGameSocket(server) {
 
   function playersIn(roomId) {
     return Array.from((rooms.get(roomId) || new Map()).values()).map(function(player) {
-      return { id: player.id, username: player.username, x: player.x, y: player.y, face: player.face, scene: player.scene };
+      return { id: player.id, username: player.username, playerColor: player.playerColor, x: player.x, y: player.y, face: player.face, scene: player.scene };
     });
   }
 
@@ -89,9 +89,15 @@ function attachGameSocket(server) {
     }
     if (players.size >= MAX_PLAYERS) return reply({ error: 'Room is full (maximum 8 players).' });
     if (socket.data.roomId) await leaveRoom(socket);
+    await pool.execute(
+      'INSERT IGNORE INTO player_profiles (user_id, player_color) VALUES (?, \'#00FFFF\')',
+      [socket.data.user.id]
+    );
+    var profileRows = (await pool.execute('SELECT player_color FROM player_profiles WHERE user_id = ?', [socket.data.user.id]))[0];
     var player = {
       id: socket.data.user.id,
       username: socket.data.user.username,
+      playerColor: profileRows[0] ? profileRows[0].player_color : '#00FFFF',
       x: 150,
       y: 10,
       face: 1,

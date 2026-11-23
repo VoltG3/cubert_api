@@ -5,7 +5,8 @@
   "scripts": {
     "start": "node ./bin/www",
     "db:migrate": "node ./scripts/migrate.js",
-    "test": "node --test test/auth.test.js test/progress.test.js test/game.test.js"
+    "db:seed": "node ./scripts/seed.js",
+    "test": "node --test test/auth.test.js test/progress.test.js test/game.test.js test/catalog.test.js test/profile.test.js test/missions.test.js test/sql.test.js"
   },
   "dependencies": {
     "cookie-parser": "~1.4.4",
