@@ -1,0 +1,45 @@
+# Node modules - tiks instalēti serverī
+node_modules/
+
+# Environment files
+.env
+.env.production
+.env.*
+
+# Uploads - bildes jau ir serverī, nav jākopē atkārtoti
+uploads/
+
+# IDE files
+.idea/
+*.iml
+
+# Git
+.git/
+.gitignore
+.gitkeep
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.swp
+*.swo
+
+# Testing
+coverage/
+.nyc_output/
+
+# Build artifacts
+dist/
+build/
+
+# Deployment
+.deployignore
+deploy.tgz

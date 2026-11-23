@@ -1,0 +1,11 @@
+CREATE TABLE IF NOT EXISTS player_progress (
+  user_id BIGINT UNSIGNED NOT NULL,
+  coins BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  player_inventory JSON NOT NULL,
+  player_equpement JSON NOT NULL,
+  player_missions JSON NOT NULL,
+  multiplayer_sessions JSON NOT NULL,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id),
+  CONSTRAINT fk_player_progress_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
