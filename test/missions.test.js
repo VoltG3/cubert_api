@@ -1,14 +1,19 @@
 var test = require('node:test');
 var assert = require('node:assert/strict');
 var crypto = require('node:crypto');
+var fs = require('node:fs');
+var path = require('node:path');
 var app = require('../app');
 var pool = require('../db');
 var missionService = require('../services/missionService');
+var splitSqlStatements = require('../scripts/sql').splitSqlStatements;
 
-test('missions persist repeatable rewards, deduplicate run events, and share the protected wallet with purchases', async function() {
+test('mission categories advance once, reconcile run events, and share the protected wallet with purchases', async function() {
   var server;
   var cookie;
   var userId;
+  var extraUserIds = [];
+  var rollbackConstraint;
   var username = 'missions-' + crypto.randomBytes(10).toString('hex');
   var password = 'missions-password';
   var salt = crypto.randomBytes(16);
@@ -39,10 +44,18 @@ test('missions persist repeatable rewards, deduplicate run events, and share the
     var missionsResponse = await get('/api/missions');
     assert.equal(missionsResponse.status, 200);
     var missionState = await missionsResponse.json();
-    assert.deepEqual(missionState.data.map(item => [item.missionKey, item.targetValue, item.rewardCoins]), [
-      ['dist', 300, 100], ['orbs', 15, 80], ['hits', 20, 150], ['pk', 1, 250]
+    assert.equal(missionState.categories.length, 4);
+    assert.deepEqual(missionState.categories.map(category => [category.title, category.tiers.length, category.completedCount, category.currentTier]), [
+      ['Distance Runner', 10, 0, 1], ['Orb Collector', 10, 0, 1], ['Arena Fighter', 10, 0, 1], ['Player Hunter', 10, 0, 1]
     ]);
-    assert.equal(missionState.data.find(item => item.missionKey === 'hits').available, false);
+    assert.equal(missionState.data.length, 40);
+    assert.ok(missionState.data.every(item => item.repeatable === false));
+    assert.deepEqual(missionState.categories[0].tiers.map(item => [item.targetValue, item.rewardCoins]), [
+      [300, 10], [600, 11], [900, 12], [1200, 13], [1500, 14], [1800, 15], [2100, 16], [2400, 17], [2700, 18], [3000, 19]
+    ]);
+    assert.deepEqual(missionState.distanceReward, { intervalMeters: 300, rewardCoins: 10 });
+    assert.ok(Number.isSafeInteger(missionState.stateRevision));
+    assert.equal(missionState.categories.find(item => item.categoryKey === 'hits').available, false);
 
     assert.equal((await post('/api/missions/events', { type: 'arena_hit_confirmed', eventId: crypto.randomUUID(), delta: 20, coins: 100000 })).status, 400);
     var runResponse = await post('/api/missions/run-sessions', {});
@@ -69,7 +82,7 @@ test('missions persist repeatable rewards, deduplicate run events, and share the
       eventId: firstEventId, type: 'run_distance_m', sessionId: run.sessionId, sequence: 1, distanceMeters: 290
     });
     assert.equal(firstDistance.status, 200);
-    assert.equal((await firstDistance.json()).data.find(item => item.missionKey === 'dist').progressValue, 290);
+    assert.equal((await firstDistance.json()).categories.find(item => item.categoryKey === 'distance').cumulativeProgress, 290);
     await pool.execute('UPDATE mission_run_sessions SET started_at = DATE_SUB(NOW(), INTERVAL 5 MINUTE) WHERE session_id = ?', [run.sessionId]);
 
     var crossingEvent = {
@@ -78,24 +91,33 @@ test('missions persist repeatable rewards, deduplicate run events, and share the
     var crossing = await post('/api/missions/events', crossingEvent);
     assert.equal(crossing.status, 200);
     var crossingResult = await crossing.json();
-    assert.equal(crossingResult.balance, 330);
-    assert.equal(crossingResult.missionRewardCoins, 300);
+    assert.equal(crossingResult.balance, 63);
+    assert.equal(crossingResult.missionRewardCoins, 33);
+    assert.equal(crossingResult.distanceRewardCoins, 30);
+    assert.equal(crossingResult.distanceMilestones, 3);
+    assert.equal(crossingResult.distanceRewardTargetMeters, 900);
     assert.equal(crossingResult.rewards.length, 3);
-    assert.equal(crossingResult.data.find(item => item.missionKey === 'dist').progressValue, 10);
-    assert.equal(crossingResult.data.find(item => item.missionKey === 'dist').completionCount, 3);
+    assert.deepEqual(crossingResult.rewards.map(item => item.missionKey), ['dist', 'dist_02', 'dist_03']);
+    assert.equal(crossingResult.categories.find(item => item.categoryKey === 'distance').cumulativeProgress, 910);
+    assert.equal(crossingResult.categories.find(item => item.categoryKey === 'distance').currentTier, 4);
+    assert.equal(crossingResult.categories.find(item => item.categoryKey === 'distance').completedCount, 3);
 
     var duplicate = await post('/api/missions/events', crossingEvent);
     assert.equal(duplicate.status, 200);
     var duplicateResult = await duplicate.json();
     assert.equal(duplicateResult.duplicate, true);
     assert.equal(duplicateResult.nextSequence, 3);
+    assert.equal(duplicateResult.balance, crossingResult.balance);
+    assert.equal(duplicateResult.stateRevision, crossingResult.stateRevision);
     var orbEvent = {
       eventId: crypto.randomUUID(), type: 'orb_collected', sessionId: run.sessionId, sequence: 3,
       distanceMeters: 923, pickupId: 'orb-1'
     };
     var orbResult = await post('/api/missions/events', orbEvent);
     assert.equal(orbResult.status, 200);
-    assert.equal((await orbResult.json()).balance, 331);
+    var orbResultBody = await orbResult.json();
+    assert.equal(orbResultBody.balance, 64);
+    assert.equal(orbResultBody.categories.find(item => item.categoryKey === 'orbs').cumulativeProgress, 1);
     var orbTooClose = await post('/api/missions/events', {
       eventId: crypto.randomUUID(), type: 'orb_collected', sessionId: run.sessionId, sequence: 4,
       distanceMeters: 935, pickupId: 'orb-2'
@@ -112,15 +134,18 @@ test('missions persist repeatable rewards, deduplicate run events, and share the
     assert.equal(endedRunEvent.status, 404);
 
     var orbEventIds = [];
+    var finalOrbResult;
     for (var orbIndex = 0; orbIndex < 14; orbIndex += 1) {
       var eventId = crypto.randomUUID();
       orbEventIds.push(eventId);
-      await missionService.applyVerifiedEvent(userId, { type: 'orb_collected', eventId: eventId, delta: 1, source: 'server' });
+      finalOrbResult = await missionService.applyVerifiedEvent(userId, { type: 'orb_collected', eventId: eventId, delta: 1, source: 'server' });
     }
+    assert.equal(finalOrbResult.missionRewardCoins, 10);
+    assert.equal(finalOrbResult.categories.find(item => item.categoryKey === 'orbs').currentTier, 2);
     var repeatedOrb = await missionService.applyVerifiedEvent(userId, { type: 'orb_collected', eventId: orbEventIds[13], delta: 1, source: 'server' });
     assert.equal(repeatedOrb.duplicate, true);
-    assert.equal(repeatedOrb.data.find(item => item.missionKey === 'orbs').progressValue, 0);
-    assert.equal(repeatedOrb.data.find(item => item.missionKey === 'orbs').completionCount, 1);
+    assert.equal(repeatedOrb.categories.find(item => item.categoryKey === 'orbs').cumulativeProgress, 15);
+    assert.equal(repeatedOrb.categories.find(item => item.categoryKey === 'orbs').completedCount, 1);
 
     await assert.rejects(missionService.applyVerifiedEvent(userId, {
       type: 'arena_hit_confirmed', eventId: crypto.randomUUID(), delta: 1, source: 'server',
@@ -131,32 +156,156 @@ test('missions persist repeatable rewards, deduplicate run events, and share the
       missionService.applyVerifiedEvent(userId, { type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 138, source: 'server' }),
       missionService.applyVerifiedEvent(userId, { type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 139, source: 'server' })
     ]);
-    assert.equal(concurrent.reduce((sum, item) => sum + item.missionRewardCoins, 0), 100);
+    assert.equal(concurrent.reduce((sum, item) => sum + item.missionRewardCoins, 0), 13);
     var afterConcurrent = await missionService.getMissions(userId);
-    assert.equal(afterConcurrent.data.find(item => item.missionKey === 'dist').progressValue, 0);
-    assert.equal(afterConcurrent.data.find(item => item.missionKey === 'dist').completionCount, 4);
+    assert.equal(afterConcurrent.categories.find(item => item.categoryKey === 'distance').cumulativeProgress, 1200);
+    assert.equal(afterConcurrent.categories.find(item => item.categoryKey === 'distance').completedCount, 4);
 
+    var hitResult;
     for (var hit = 0; hit < 20; hit += 1) {
-      await missionService.applyVerifiedEvent(userId, {
+      hitResult = await missionService.applyVerifiedEvent(userId, {
         type: 'arena_hit_confirmed', eventId: crypto.randomUUID(), delta: 1, source: 'server',
         attackerId: userId, victimId: 'opponent-' + hit, victimIsPlayer: true
       });
     }
+    assert.equal(hitResult.data.find(item => item.missionKey === 'hits').completed, true);
+    assert.equal(hitResult.data.find(item => item.missionKey === 'hits').available, false);
+    assert.equal(hitResult.missionRewardCoins, 10);
     var defeat = await missionService.applyVerifiedEvent(userId, {
       type: 'arena_player_defeated', eventId: crypto.randomUUID(), delta: 1, source: 'server',
       attackerId: userId, victimId: 'opponent', victimIsPlayer: true
     });
-    assert.equal(defeat.missionRewardCoins, 250);
+    assert.equal(defeat.missionRewardCoins, 10);
+    assert.equal(defeat.data.find(item => item.missionKey === 'pk').completed, true);
+    assert.equal(defeat.data.find(item => item.missionKey === 'pk').available, false);
+
+    async function createExtraUser(label) {
+      var extraUsername = 'missions-' + label + '-' + crypto.randomBytes(8).toString('hex');
+      var extraSalt = crypto.randomBytes(16);
+      var extraHash = 'scrypt$' + extraSalt.toString('hex') + '$' + crypto.scryptSync(password, extraSalt, 64).toString('hex');
+      var inserted = (await pool.execute(
+        'INSERT INTO users (username, user_role, password_hash, user_registred, is_active) VALUES (?, ?, ?, NOW(), 1)',
+        [extraUsername, 'user', extraHash]
+      ))[0];
+      extraUserIds.push(inserted.insertId);
+      return inserted.insertId;
+    }
+
+    var transitionUserId = await createExtraUser('distance-transition');
+    var at299 = await missionService.applyVerifiedEvent(transitionUserId, {
+      type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 299, source: 'server'
+    });
+    assert.equal(at299.missionRewardCoins, 0);
+    var crossing300Id = crypto.randomUUID();
+    var at300 = await missionService.applyVerifiedEvent(transitionUserId, {
+      type: 'run_distance_m', eventId: crossing300Id, delta: 1, source: 'server',
+      previousDistanceMeters: 299, distanceMeters: 300
+    });
+    assert.equal(at300.missionRewardCoins, 10);
+    assert.equal(at300.distanceRewardCoins, 10);
+    assert.equal(at300.categories.find(item => item.categoryKey === 'distance').currentTier, 2);
+    assert.equal(at300.categories.find(item => item.categoryKey === 'distance').tiers[1].cumulativeProgress, 300);
+    assert.equal(at300.categories.find(item => item.categoryKey === 'distance').tiers[1].targetValue, 600);
+    var replay300 = await missionService.applyVerifiedEvent(transitionUserId, {
+      type: 'run_distance_m', eventId: crossing300Id, delta: 1, source: 'server',
+      previousDistanceMeters: 299, distanceMeters: 300
+    });
+    assert.equal(replay300.duplicate, true);
+    assert.equal(replay300.missionRewardCoins, 0);
+    var at600 = await missionService.applyVerifiedEvent(transitionUserId, {
+      type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 300, source: 'server',
+      previousDistanceMeters: 300, distanceMeters: 600
+    });
+    assert.equal(at600.missionRewardCoins, 11);
+    assert.equal(at600.distanceRewardCoins, 10);
+    assert.equal(at600.categories.find(item => item.categoryKey === 'distance').currentTier, 3);
+
+    var legacyUserId = await createExtraUser('legacy-progress');
+    var distDefinitionId = (await pool.execute('SELECT id FROM mission_definitions WHERE mission_key = \'dist\''))[0][0].id;
+    var distanceCategoryId = (await pool.execute('SELECT id FROM mission_categories WHERE category_key = \'distance\''))[0][0].id;
+    await pool.execute(
+      'INSERT INTO player_mission_progress (user_id, mission_id, progress_value, completion_count) VALUES (?, ?, 60, 1)',
+      [legacyUserId, distDefinitionId]
+    );
+    await pool.execute(
+      'INSERT INTO player_mission_category_progress (user_id, category_id, progress_value, migration_provenance) VALUES (?, ?, 360, \'legacy_progress\')',
+      [legacyUserId, distanceCategoryId]
+    );
+    var legacyMigration = fs.readFileSync(path.join(__dirname, '../migrations/009-legacy-progress-completions.sql'), 'utf8');
+    for (var legacyMigrationStatement of splitSqlStatements(legacyMigration)) await pool.query(legacyMigrationStatement);
+    var legacyCompletionState = await missionService.getMissions(legacyUserId);
+    var migratedLegacyDistance = legacyCompletionState.categories.find(item => item.categoryKey === 'distance');
+    assert.equal(migratedLegacyDistance.currentTier, 2);
+    assert.equal(migratedLegacyDistance.cumulativeProgress, 360);
+    assert.equal(migratedLegacyDistance.tiers[0].provenance, 'legacy_progress');
+    assert.equal(migratedLegacyDistance.tiers[0].awardedCoins, 0);
+    assert.equal(legacyCompletionState.balance, 0);
+    for (var repeatedLegacyStatement of splitSqlStatements(legacyMigration)) await pool.query(repeatedLegacyStatement);
+    var legacyCompletions = (await pool.execute(
+      'SELECT COUNT(*) AS count FROM player_mission_completions WHERE user_id = ? AND mission_id = ?',
+      [legacyUserId, distDefinitionId]
+    ))[0][0];
+    assert.equal(Number(legacyCompletions.count), 1);
+
+    var concurrentUserId = await createExtraUser('concurrent');
+    var simultaneous = await Promise.all([
+      missionService.applyVerifiedEvent(concurrentUserId, { type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 300, source: 'server' }),
+      missionService.applyVerifiedEvent(concurrentUserId, { type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 300, source: 'server' })
+    ]);
+    assert.equal(simultaneous.reduce((sum, item) => sum + item.missionRewardCoins, 0), 21);
+    var concurrentState = await missionService.getMissions(concurrentUserId);
+    assert.equal(concurrentState.categories.find(item => item.categoryKey === 'distance').cumulativeProgress, 600);
+    assert.equal(concurrentState.categories.find(item => item.categoryKey === 'distance').completedCount, 2);
+
+    var tierXUserId = await createExtraUser('tier-x');
+    var tierXResult = await missionService.applyVerifiedEvent(tierXUserId, {
+      type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 3000, source: 'server',
+      previousDistanceMeters: 0, distanceMeters: 3000
+    });
+    assert.equal(tierXResult.missionRewardCoins, 145);
+    assert.equal(tierXResult.distanceRewardCoins, 100);
+    assert.equal(tierXResult.categories.find(item => item.categoryKey === 'distance').currentTier, null);
+    var afterTierX = await missionService.applyVerifiedEvent(tierXUserId, {
+      type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 300, source: 'server',
+      previousDistanceMeters: 3000, distanceMeters: 3300
+    });
+    assert.equal(afterTierX.missionRewardCoins, 0);
+    assert.equal(afterTierX.distanceRewardCoins, 10);
+    assert.equal(afterTierX.coinCredit, 10);
+
+    var rollbackUserId = await createExtraUser('rollback');
+    await missionService.applyVerifiedEvent(rollbackUserId, { type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 299, source: 'server' });
+    var failedEventId = crypto.randomUUID();
+    rollbackConstraint = 'chk_junie_rollback_' + crypto.randomBytes(5).toString('hex');
+    await pool.query("ALTER TABLE mission_reward_history ADD CONSTRAINT `" + rollbackConstraint + "` CHECK (event_id <> '" + failedEventId + "')");
+    await assert.rejects(missionService.applyVerifiedEvent(rollbackUserId, { type: 'run_distance_m', eventId: failedEventId, delta: 1, source: 'server' }));
+    var rolledBackProgress = (await pool.execute(
+      'SELECT progress_value FROM player_mission_category_progress WHERE user_id = ? AND category_id = (SELECT id FROM mission_categories WHERE category_key = \'distance\')',
+      [rollbackUserId]
+    ))[0][0];
+    var rolledBackReceipt = (await pool.execute('SELECT COUNT(*) AS count FROM mission_event_receipts WHERE user_id = ? AND event_id = ?', [rollbackUserId, failedEventId]))[0][0];
+    var rolledBackCompletion = (await pool.execute(
+      'SELECT COUNT(*) AS count FROM player_mission_completions c JOIN mission_definitions d ON d.id = c.mission_id WHERE c.user_id = ? AND d.mission_key = \'dist\'',
+      [rollbackUserId]
+    ))[0][0];
+    assert.equal(Number(rolledBackProgress.progress_value), 299);
+    assert.equal(Number(rolledBackReceipt.count), 0);
+    assert.equal(Number(rolledBackCompletion.count), 0);
+    await pool.query('ALTER TABLE mission_reward_history DROP CHECK `' + rollbackConstraint + '`');
+    rollbackConstraint = null;
 
     await pool.execute(
       'UPDATE player_progress SET coins = 1000000, player_inventory = JSON_ARRAY(\'death\', \'cap\'), player_equpement = JSON_OBJECT(\'weapon\', \'death\', \'hat\', \'cap\') WHERE user_id = ?',
       [userId]
     );
+    var swordPrice = Number((await pool.execute('SELECT price FROM weapons WHERE weapon_key = \'sword\''))[0][0].price);
+    await pool.execute('UPDATE player_wallets SET balance = 2000 WHERE user_id = ?', [userId]);
+    var expectedPurchaseBalance = 2000 - swordPrice;
     var purchase = await post('/api/game/purchase', { itemType: 'weapon', itemKey: 'sword' });
     assert.equal(purchase.status, 200);
-    assert.equal((await purchase.json()).balance, 125);
+    assert.equal((await purchase.json()).balance, expectedPurchaseBalance);
     var repeatedPurchase = await post('/api/game/purchase', { itemType: 'weapon', itemKey: 'sword' });
-    assert.equal((await repeatedPurchase.json()).balance, 125);
+    assert.equal((await repeatedPurchase.json()).balance, expectedPurchaseBalance);
     assert.equal((await post('/api/game/purchase', { itemType: 'weapon', itemKey: 'death' })).status, 409);
 
     var forgedCoins = await fetch(base + '/api/game/progress', {
@@ -168,7 +317,7 @@ test('missions persist repeatable rewards, deduplicate run events, and share the
     });
     assert.equal(equipped.status, 200);
     var progress = await (await get('/api/game/progress')).json();
-    assert.equal(Number(progress.coins), 125);
+    assert.equal(Number(progress.coins), expectedPurchaseBalance);
     assert.deepEqual(progress.player_inventory, ['sword']);
     assert.deepEqual(progress.player_equpement, { weapon: 'sword', hat: 'none' });
 
@@ -180,8 +329,10 @@ test('missions persist repeatable rewards, deduplicate run events, and share the
     var history = (await pool.execute('SELECT COUNT(*) AS count FROM mission_reward_history WHERE user_id = ?', [userId]))[0][0];
     assert.equal(Number(history.count), 7);
   } finally {
+    if (rollbackConstraint) await pool.query('ALTER TABLE mission_reward_history DROP CHECK `' + rollbackConstraint + '`').catch(function() {});
     if (server && cookie) await fetch('http://127.0.0.1:' + server.address().port + '/api/auth/logout', { method: 'POST', headers: { cookie: cookie } }).catch(function() {});
     if (server) await new Promise(resolve => server.close(resolve));
+    for (var extraUserId of extraUserIds) await pool.execute('DELETE FROM users WHERE id = ?', [extraUserId]).catch(function() {});
     if (userId) await pool.execute('DELETE FROM users WHERE id = ?', [userId]).catch(function() {});
     await pool.end();
   }

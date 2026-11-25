@@ -4,6 +4,7 @@ var crypto = require('node:crypto');
 var http = require('node:http');
 var app = require('../app');
 var pool = require('../db');
+var missionService = require('../services/missionService');
 var { io: connect } = require('socket.io-client');
 var { attachGameSocket } = require('../game/socket');
 
@@ -26,6 +27,22 @@ function waitForEvent(socket, event) {
   });
 }
 
+function waitForEventMatching(socket, event, predicate) {
+  return new Promise(function(resolve, reject) {
+    var timeout = setTimeout(function() {
+      socket.off(event, onEvent);
+      reject(new Error('Timed out waiting for matching ' + event));
+    }, 3000);
+    function onEvent(payload) {
+      if (!predicate(payload)) return;
+      clearTimeout(timeout);
+      socket.off(event, onEvent);
+      resolve(payload);
+    }
+    socket.on(event, onEvent);
+  });
+}
+
 function connectSocket(url, cookie) {
   var socket = connect(url, {
     path: '/api/socket.io',
@@ -43,6 +60,7 @@ function connectSocket(url, cookie) {
 test('Socket.IO requires an active login and isolates 8-player rooms', async function() {
   var connection = await pool.getConnection();
   var originalExecute = pool.execute;
+  var originalApplyVerifiedEvent = missionService.applyVerifiedEvent;
   var server;
   var ioServer;
   var clients = [];
@@ -79,17 +97,72 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     }
 
     var first = await loginAndConnect(usernames[0]);
+    var initialDirectoryEvent = waitForEvent(first.socket, 'rooms:snapshot');
+    assert.deepEqual(await emit(first.socket, 'rooms:subscribe', {}), { ok: true });
+    var initialDirectory = await initialDirectoryEvent;
+    assert.equal(initialDirectory.rooms.length, 5);
+    assert.deepEqual(initialDirectory.rooms.map(room => room.id), ['lobby-1', 'lobby-2', 'lobby-3', 'lobby-4', 'lobby-5']);
     var created = await emit(first.socket, 'room:create', { username: 'forged-name' });
-    assert.match(created.roomId, /^[a-f0-9]{8}$/);
+    assert.match(created.roomId, /^[A-Za-z0-9_-]{24}$/);
     assert.equal(created.players[0].username, usernames[0]);
     assert.equal(created.players[0].y, 10, 'room start positions use distance above the ground');
     assert.equal(created.players[0].playerColor, '#123ABC');
+    assert.equal(created.world.profileId, 'supported-spikes-v1');
+    assert.equal(initialDirectory.rooms.some(room => room.id === created.roomId), false);
+
+    var bootstrap = await emit(first.socket, 'world:bootstrap', {});
+    assert.equal(bootstrap.world.worldId, created.world.worldId);
+    assert.equal(bootstrap.chunks[0].chunkIndex, 0);
+    var firstChunks = await emit(first.socket, 'world:chunks:request', { worldId: created.world.worldId, chunkIndices: [0, 0, 1] });
+    var repeatChunk = await emit(first.socket, 'world:chunks:request', { worldId: created.world.worldId, chunkIndices: [0] });
+    assert.deepEqual(firstChunks.chunks[0], repeatChunk.chunks[0]);
+    assert.equal(firstChunks.chunks.length, 2);
+    assert.equal(firstChunks.chunks[0].objects.length >= 3, true);
+    var invalidChunks = await emit(first.socket, 'world:chunks:request', { chunkIndices: [0, 1, 2, 3, 4, 5] });
+    assert.match(invalidChunks.error, /Chunk request is invalid/);
 
     var second = await loginAndConnect(usernames[1]);
     var joinedEvent = waitForEvent(first.socket, 'room:players');
     var joined = await emit(second.socket, 'room:join', { roomId: created.roomId });
     assert.equal(joined.players.length, 2);
     assert.equal((await joinedEvent).players.length, 2);
+
+    var orbChunks = await emit(first.socket, 'world:chunks:request', { worldId: created.world.worldId, chunkIndices: [0, 1, 2, 3, 4] });
+    var orbEntry = orbChunks.chunks.flatMap(chunk => chunk.objects.map(object => ({ chunk: chunk, object: object })))
+      .find(entry => entry.object.type === 'orb');
+    assert.ok(orbEntry, 'the test world should provide at least one orb in its first five chunks');
+    var runUpdate = waitForEvent(first.socket, 'room:players');
+    first.socket.emit('player:update', { x: orbEntry.object.x, y: orbEntry.object.heightAboveGround, face: 1, scene: 'run' });
+    assert.equal((await runUpdate).players.find(player => player.id === firstUserId).scene, 'run');
+    var verifiedEvents = [];
+    var missionResult = { data: [], balance: 1, duplicate: false, rewards: [], missionRewardCoins: 0, coinCredit: 1 };
+    missionService.applyVerifiedEvent = async function(userId, event) {
+      verifiedEvents.push({ userId: userId, event: event });
+      return missionResult;
+    };
+    var firstOrbBroadcast = waitForEvent(first.socket, 'world:orb:collected');
+    var secondOrbBroadcast = waitForEvent(second.socket, 'world:orb:collected');
+    var collected = await emit(first.socket, 'world:orb:collect', { worldId: created.world.worldId, orbId: orbEntry.object.id });
+    assert.equal(collected.balance, 1);
+    var orbBroadcast = { worldId: created.world.worldId, orbId: orbEntry.object.id, collectorId: firstUserId };
+    assert.deepEqual(await firstOrbBroadcast, orbBroadcast);
+    assert.deepEqual(await secondOrbBroadcast, orbBroadcast);
+    assert.equal(verifiedEvents.length, 1);
+    assert.equal(verifiedEvents[0].userId, firstUserId);
+    assert.deepEqual(verifiedEvents[0].event, {
+      type: 'orb_collected',
+      eventId: crypto.createHash('sha256').update(created.world.worldId + ':' + orbEntry.object.id).digest('hex'),
+      delta: 1,
+      source: 'server'
+    });
+    var collectedChunk = await emit(first.socket, 'world:chunks:request', { worldId: created.world.worldId, chunkIndices: [orbEntry.chunk.chunkIndex] });
+    assert.equal(collectedChunk.chunks[0].objects.some(object => object.id === orbEntry.object.id), false);
+    var duplicateCollection = await emit(first.socket, 'world:orb:collect', { worldId: created.world.worldId, orbId: orbEntry.object.id });
+    assert.equal(duplicateCollection.duplicate, true);
+    assert.equal(verifiedEvents.length, 1);
+    var otherPlayerCollection = await emit(second.socket, 'world:orb:collect', { worldId: created.world.worldId, orbId: orbEntry.object.id });
+    assert.match(otherPlayerCollection.error, /not available/);
+
     var storedRooms = (await connection.execute('SELECT pp.multiplayer_sessions FROM player_progress pp JOIN users u ON u.id = pp.user_id WHERE u.username = ?', [usernames[0]]))[0][0].multiplayer_sessions;
     assert.equal(storedRooms.length, 1);
     assert.equal(storedRooms[0].roomId, created.roomId);
@@ -114,8 +187,22 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
       assert.equal(response.players.length, index + 1);
     }
     var ninth = await loginAndConnect(usernames[8]);
+    var deniedBootstrap = await emit(ninth.socket, 'world:bootstrap', {});
+    assert.match(deniedBootstrap.error, /Join a room/);
     var full = await emit(ninth.socket, 'room:join', { roomId: created.roomId });
     assert.match(full.error, /Room is full/);
+    var publicJoinEvent = waitForEvent(first.socket, 'rooms:update');
+    var publicJoin = await emit(ninth.socket, 'room:join', { roomId: 'lobby-1' });
+    assert.equal(publicJoin.roomId, 'lobby-1');
+    var publicSnapshot = await publicJoinEvent;
+    assert.equal(publicSnapshot.rooms[0].playerCount, 1);
+    assert.equal(publicSnapshot.rooms[0].players[0].username, usernames[8]);
+    assert.equal(Object.prototype.hasOwnProperty.call(publicSnapshot.rooms[0].players[0], 'x'), false);
+    assert.equal(JSON.stringify(publicSnapshot).includes(created.roomId), false);
+    var sceneUpdate = waitForEventMatching(first.socket, 'rooms:update', snapshot => snapshot.rooms[0].players[0].scene === 'run');
+    ninth.socket.emit('player:update', { x: 360, y: 120, face: 1, scene: 'run' });
+    var runSnapshot = await sceneUpdate;
+    assert.equal(runSnapshot.rooms[0].players[0].scene, 'run');
 
     await connection.execute('UPDATE player_profiles SET player_color = ? WHERE user_id = ?', ['#A0B1C2', firstUserId]);
     var reconnectEvent = new Promise(resolve => first.socket.once('disconnect', resolve));
@@ -149,6 +236,7 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     if (ioServer) await new Promise(resolve => ioServer.close(resolve));
     else if (server) await new Promise(resolve => server.close(resolve));
     pool.execute = originalExecute;
+    missionService.applyVerifiedEvent = originalApplyVerifiedEvent;
     await connection.rollback();
     connection.release();
     await pool.end();

@@ -3,6 +3,19 @@ var pool = require('../db');
 
 var RUN_EVENT_TYPES = new Set(['run_distance_m', 'orb_collected']);
 var TRUSTED_EVENT_TYPES = new Set(['run_distance_m', 'orb_collected', 'arena_hit_confirmed', 'arena_player_defeated']);
+var AVAILABLE_EVENT_TYPES = new Set(['run_distance_m', 'orb_collected']);
+var DISTANCE_REWARD = Object.freeze({ intervalMeters: 300, rewardCoins: 10 });
+
+function calculateDistanceReward(previousDistanceMeters, distanceMeters) {
+  var milestones = Math.max(0,
+    Math.floor(distanceMeters / DISTANCE_REWARD.intervalMeters) - Math.floor(previousDistanceMeters / DISTANCE_REWARD.intervalMeters)
+  );
+  return {
+    milestones: milestones,
+    coins: milestones * DISTANCE_REWARD.rewardCoins,
+    targetMeters: milestones ? Math.floor(distanceMeters / DISTANCE_REWARD.intervalMeters) * DISTANCE_REWARD.intervalMeters : 0
+  };
+}
 
 function serviceError(status, message) {
   var error = new Error(message);
@@ -27,14 +40,20 @@ async function ensureWallet(connection, userId) {
 
 async function readState(connection, userId) {
   var walletRows = (await connection.execute('SELECT balance FROM player_wallets WHERE user_id = ?', [userId]))[0];
-  var rows = (await connection.execute(
-    'SELECT d.id, d.mission_key AS missionKey, d.title, d.description, d.event_type AS eventType, d.target_value AS targetValue, d.reward_coins AS rewardCoins, d.repeatable, d.icon_key AS iconKey, COALESCE(p.progress_value, 0) AS progressValue, COALESCE(p.completion_count, 0) AS completionCount FROM mission_definitions d LEFT JOIN player_mission_progress p ON p.mission_id = d.id AND p.user_id = ? WHERE d.is_active = 1 ORDER BY d.sort_order, d.id',
+  var categories = (await connection.execute(
+    'SELECT c.id, c.category_key AS categoryKey, c.title, c.event_type AS eventType, c.icon_key AS iconKey, c.sort_order AS sortOrder, COALESCE(p.progress_value, 0) AS cumulativeProgress FROM mission_categories c LEFT JOIN player_mission_category_progress p ON p.category_id = c.id AND p.user_id = ? WHERE c.is_active = 1 ORDER BY c.sort_order, c.id',
     [userId]
   ))[0];
-  return {
-    balance: Number(walletRows[0] ? walletRows[0].balance : 0),
-    data: rows.map(function(row) {
+  var rows = (await connection.execute(
+    'SELECT d.id, d.mission_key AS missionKey, d.title, d.description, d.event_type AS eventType, d.target_value AS targetValue, d.reward_coins AS rewardCoins, d.repeatable, d.icon_key AS iconKey, d.tier, c.id AS categoryId, c.category_key AS categoryKey, c.title AS categoryTitle, c.sort_order AS categorySortOrder, COALESCE(p.progress_value, 0) AS cumulativeProgress, pc.completed_at AS completedAt, pc.awarded_coins AS awardedCoins, pc.provenance, pc.source_history_id AS sourceHistoryId FROM mission_definitions d JOIN mission_categories c ON c.id = d.category_id LEFT JOIN player_mission_category_progress p ON p.category_id = c.id AND p.user_id = ? LEFT JOIN player_mission_completions pc ON pc.mission_id = d.id AND pc.user_id = ? WHERE d.is_active = 1 ORDER BY c.sort_order, d.tier',
+    [userId, userId]
+  ))[0];
+  var categoryModels = categories.map(function(category) {
+    var tiers = rows.filter(function(row) { return row.categoryKey === category.categoryKey; }).map(function(row) {
+      var isCompleted = row.completedAt !== null;
+      var available = AVAILABLE_EVENT_TYPES.has(row.eventType);
       return {
+        id: Number(row.id),
         missionKey: row.missionKey,
         title: row.title,
         description: row.description,
@@ -43,11 +62,61 @@ async function readState(connection, userId) {
         rewardCoins: Number(row.rewardCoins),
         repeatable: Boolean(row.repeatable),
         iconKey: row.iconKey,
-        progressValue: Number(row.progressValue),
-        completionCount: Number(row.completionCount),
-        available: row.missionKey === 'dist' || row.missionKey === 'orbs'
+        tier: Number(row.tier),
+        progressValue: Number(row.cumulativeProgress),
+        cumulativeProgress: Number(row.cumulativeProgress),
+        available: available,
+        completed: isCompleted,
+        completedAt: row.completedAt,
+        awardedCoins: row.awardedCoins === null ? null : Number(row.awardedCoins),
+        provenance: row.provenance,
+        sourceHistoryId: row.sourceHistoryId === null ? null : Number(row.sourceHistoryId)
       };
-    })
+    });
+    var completedCount = tiers.filter(function(tier) { return tier.completed; }).length;
+    var current = tiers.find(function(tier) { return !tier.completed; });
+    tiers.forEach(function(tier) {
+      tier.isCurrent = Boolean(current && tier.tier === current.tier);
+      tier.locked = !tier.completed && !tier.isCurrent;
+      tier.status = tier.completed ? 'completed'
+        : tier.locked ? 'locked'
+          : !tier.available ? 'unavailable'
+            : tier.cumulativeProgress >= tier.targetValue ? 'pending' : 'current';
+    });
+    return {
+      categoryKey: category.categoryKey,
+      title: category.title,
+      eventType: category.eventType,
+      iconKey: category.iconKey,
+      sortOrder: Number(category.sortOrder),
+      cumulativeProgress: Number(category.cumulativeProgress),
+      completedCount: completedCount,
+      totalCount: tiers.length,
+      currentTier: current ? current.tier : null,
+      available: AVAILABLE_EVENT_TYPES.has(category.eventType),
+      tiers: tiers
+    };
+  });
+  var missionData = categoryModels.reduce(function(all, category) {
+    category.tiers.forEach(function(tier) {
+      all.push(Object.assign({}, tier, {
+        categoryKey: category.categoryKey,
+        categoryTitle: category.title,
+        categorySortOrder: category.sortOrder,
+        completionCount: category.completedCount
+      }));
+    });
+    return all;
+  }, []);
+  return {
+    balance: Number(walletRows[0] ? walletRows[0].balance : 0),
+    stateRevision: Number((await connection.execute(
+      'SELECT COALESCE(MAX(id), 0) AS stateRevision FROM mission_event_receipts WHERE user_id = ?',
+      [userId]
+    ))[0][0].stateRevision),
+    distanceReward: DISTANCE_REWARD,
+    categories: categoryModels,
+    data: missionData
   };
 }
 
@@ -57,25 +126,28 @@ async function ensureMissionRowsOnPool(userId) {
     [userId]
   );
   await pool.execute('INSERT IGNORE INTO player_wallets (user_id, balance) VALUES (?, 0)', [userId]);
-  await pool.execute(
-    'INSERT IGNORE INTO player_mission_progress (user_id, mission_id) SELECT ?, id FROM mission_definitions WHERE is_active = 1',
-    [userId]
-  );
   return readState(pool, userId);
 }
 
 async function withTransaction(callback) {
-  var connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-    var result = await callback(connection);
-    await connection.commit();
-    return result;
-  } catch (error) {
-    try { await connection.rollback(); } catch (rollbackError) { /* preserve the original error */ }
-    throw error;
-  } finally {
-    connection.release();
+  var attempt = 0;
+  while (true) {
+    var connection = await pool.getConnection();
+    var retry = false;
+    try {
+      await connection.beginTransaction();
+      var result = await callback(connection);
+      await connection.commit();
+      return result;
+    } catch (error) {
+      try { await connection.rollback(); } catch (rollbackError) { /* preserve the original error */ }
+      if (attempt < 2 && error && (error.code === 'ER_LOCK_DEADLOCK' || error.code === 'ER_LOCK_WAIT_TIMEOUT')) retry = true;
+      else throw error;
+    } finally {
+      connection.release();
+    }
+    attempt += 1;
+    if (retry) await new Promise(resolve => setTimeout(resolve, attempt * 10));
   }
 }
 
@@ -101,49 +173,65 @@ async function applyProgressEvents(connection, userId, eventId, changes, extraCo
   var affectedMissions = new Set();
   for (var change of changes) {
     if (!TRUSTED_EVENT_TYPES.has(change.type) || !Number.isSafeInteger(change.delta) || change.delta <= 0) continue;
-    var definitions = (await connection.execute(
-      'SELECT id, mission_key AS missionKey, target_value AS targetValue, reward_coins AS rewardCoins, repeatable FROM mission_definitions WHERE event_type = ? AND is_active = 1 ORDER BY id FOR UPDATE',
+    var categories = (await connection.execute(
+      'SELECT id, category_key AS categoryKey FROM mission_categories WHERE event_type = ? AND is_active = 1 FOR UPDATE',
       [change.type]
     ))[0];
-    for (var definition of definitions) {
-      await connection.execute('INSERT IGNORE INTO player_mission_progress (user_id, mission_id) VALUES (?, ?)', [userId, definition.id]);
+    for (var category of categories) {
+      await connection.execute(
+        'INSERT IGNORE INTO player_mission_category_progress (user_id, category_id) VALUES (?, ?)',
+        [userId, category.id]
+      );
       var progressRows = (await connection.execute(
-        'SELECT progress_value AS progressValue, completion_count AS completionCount FROM player_mission_progress WHERE user_id = ? AND mission_id = ? FOR UPDATE',
-        [userId, definition.id]
+        'SELECT progress_value AS progressValue FROM player_mission_category_progress WHERE user_id = ? AND category_id = ? FOR UPDATE',
+        [userId, category.id]
       ))[0];
-      var oldValue = Number(progressRows[0].progressValue);
-      var oldCount = Number(progressRows[0].completionCount);
-      var target = Number(definition.targetValue);
-      var total = oldValue + change.delta;
-      var completions = Math.floor(total / target);
-      var remainder = total % target;
-      if (!definition.repeatable) {
-        completions = oldCount === 0 ? Math.min(1, completions) : 0;
-        remainder = completions ? 0 : Math.min(oldValue, target);
-      }
-      var granted = 0;
-      for (var index = 1; index <= completions; index += 1) {
-        var sequence = oldCount + index;
-        var inserted = (await connection.execute(
-          'INSERT IGNORE INTO mission_reward_history (user_id, mission_id, completion_sequence, reward_coins, event_id) VALUES (?, ?, ?, ?, ?)',
-          [userId, definition.id, sequence, Number(definition.rewardCoins), eventId]
+      var previousProgress = Number(progressRows[0].progressValue);
+      var cumulativeProgress = previousProgress + change.delta;
+      if (!Number.isSafeInteger(cumulativeProgress)) throw serviceError(409, 'Mission progress has reached its supported limit.');
+      await connection.execute(
+        'UPDATE player_mission_category_progress SET progress_value = ?, migration_provenance = \'verified_events\' WHERE user_id = ? AND category_id = ?',
+        [cumulativeProgress, userId, category.id]
+      );
+      var definitions = (await connection.execute(
+        'SELECT id, mission_key AS missionKey, target_value AS targetValue, reward_coins AS rewardCoins, tier FROM mission_definitions WHERE category_id = ? AND is_active = 1 ORDER BY tier FOR UPDATE',
+        [category.id]
+      ))[0];
+      for (var definition of definitions) {
+        if (Number(definition.targetValue) > cumulativeProgress) continue;
+        var existingCompletion = (await connection.execute(
+          'SELECT mission_id FROM player_mission_completions WHERE user_id = ? AND mission_id = ? FOR UPDATE',
+          [userId, definition.id]
         ))[0];
-        if (inserted.affectedRows === 1) {
-          granted += Number(definition.rewardCoins);
-          rewards.push({ missionKey: definition.missionKey, rewardCoins: Number(definition.rewardCoins), completionSequence: sequence });
+        if (existingCompletion.length) continue;
+        var completionInsert = (await connection.execute(
+          'INSERT IGNORE INTO player_mission_completions (user_id, mission_id, awarded_coins, provenance) VALUES (?, ?, ?, \'verified_event\')',
+          [userId, definition.id, Number(definition.rewardCoins)]
+        ))[0];
+        if (completionInsert.affectedRows !== 1) continue;
+        var historyInsert = (await connection.execute(
+          'INSERT IGNORE INTO mission_reward_history (user_id, mission_id, completion_sequence, reward_coins, event_id) VALUES (?, ?, 1, ?, ?)',
+          [userId, definition.id, Number(definition.rewardCoins), eventId]
+        ))[0];
+        if (historyInsert.affectedRows === 1) {
+          rewardCoins += Number(definition.rewardCoins);
+          rewards.push({ missionKey: definition.missionKey, rewardCoins: Number(definition.rewardCoins), completionSequence: 1, tier: Number(definition.tier) });
+          affectedMissions.add(definition.missionKey);
+        } else {
+          var priorHistory = (await connection.execute(
+            'SELECT id, reward_coins AS rewardCoins, awarded_at AS awardedAt FROM mission_reward_history WHERE user_id = ? AND mission_id = ? ORDER BY id LIMIT 1 FOR UPDATE',
+            [userId, definition.id]
+          ))[0];
+          if (priorHistory[0]) {
+            await connection.execute(
+              'UPDATE player_mission_completions SET awarded_coins = ?, provenance = \'legacy_history\', source_history_id = ?, completed_at = ? WHERE user_id = ? AND mission_id = ?',
+              [Number(priorHistory[0].rewardCoins), priorHistory[0].id, priorHistory[0].awardedAt, userId, definition.id]
+            );
+          } else {
+            throw new Error('Mission reward history could not be recorded.');
+          }
         }
       }
-      var completionIncrement = completions;
-      if (completionIncrement) {
-        var insertedCompletions = rewards.filter(function(item) { return item.missionKey === definition.missionKey; }).length;
-        completionIncrement = insertedCompletions;
-      }
-      await connection.execute(
-        'UPDATE player_mission_progress SET progress_value = ?, completion_count = completion_count + ? WHERE user_id = ? AND mission_id = ?',
-        [remainder, completionIncrement, userId, definition.id]
-      );
-      rewardCoins += granted;
-      affectedMissions.add(definition.missionKey);
     }
   }
   var walletCredit = rewardCoins + extraCoins;
@@ -158,6 +246,9 @@ async function finishResult(connection, userId, processing, duplicate) {
     rewards: processing ? processing.rewards : [],
     missionRewardCoins: processing ? processing.missionRewardCoins : 0,
     coinCredit: processing ? processing.coinCredit : 0,
+    distanceRewardCoins: processing ? processing.distanceRewardCoins || 0 : 0,
+    distanceMilestones: processing ? processing.distanceMilestones || 0 : 0,
+    distanceRewardTargetMeters: processing ? processing.distanceRewardTargetMeters || 0 : 0,
     affectedMissions: processing ? processing.affectedMissions : []
   });
 }
@@ -195,10 +286,15 @@ async function applyVerifiedEvent(userId, event) {
     });
     if (!accepted) return finishResult(connection, userId, null, true);
     var extraCoins = event.type === 'orb_collected' ? 1 : 0;
+    var distanceReward = { milestones: 0, coins: 0, targetMeters: 0 };
     if (event.type === 'run_distance_m' && Number.isSafeInteger(event.previousDistanceMeters) && Number.isSafeInteger(event.distanceMeters)) {
-      extraCoins = Math.max(0, Math.floor(event.distanceMeters / 300) - Math.floor(event.previousDistanceMeters / 300)) * 10;
+      distanceReward = calculateDistanceReward(event.previousDistanceMeters, event.distanceMeters);
+      extraCoins = distanceReward.coins;
     }
     var processing = await applyProgressEvents(connection, userId, event.eventId, [{ type: event.type, delta: event.delta }], extraCoins);
+    processing.distanceRewardCoins = distanceReward.coins;
+    processing.distanceMilestones = distanceReward.milestones;
+    processing.distanceRewardTargetMeters = distanceReward.targetMeters;
     return finishResult(connection, userId, processing, false);
   });
 }
@@ -244,9 +340,12 @@ async function recordRunEvent(userId, event) {
     var changes = [];
     if (deltaDistance > 0) changes.push({ type: 'run_distance_m', delta: deltaDistance });
     if (event.type === 'orb_collected') changes.push({ type: 'orb_collected', delta: 1 });
-    var distanceCoins = Math.max(0, Math.floor(newDistance / 300) - Math.floor(priorDistance / 300)) * 10;
-    var extraCoins = distanceCoins + (event.type === 'orb_collected' ? 1 : 0);
+    var distanceReward = calculateDistanceReward(priorDistance, newDistance);
+    var extraCoins = distanceReward.coins + (event.type === 'orb_collected' ? 1 : 0);
     var processing = await applyProgressEvents(connection, userId, event.eventId, changes, extraCoins);
+    processing.distanceRewardCoins = distanceReward.coins;
+    processing.distanceMilestones = distanceReward.milestones;
+    processing.distanceRewardTargetMeters = distanceReward.targetMeters;
     await connection.execute(
       'UPDATE mission_run_sessions SET last_sequence = ?, distance_meters = ?, last_event_at = NOW(), last_orb_distance_meters = IF(? = 1, ?, last_orb_distance_meters), last_orb_at = IF(? = 1, NOW(), last_orb_at) WHERE session_id = ? AND user_id = ?',
       [event.sequence, newDistance, event.type === 'orb_collected' ? 1 : 0, newDistance, event.type === 'orb_collected' ? 1 : 0, event.sessionId, userId]
@@ -295,6 +394,7 @@ async function endRunSession(userId, sessionId) {
 
 module.exports = {
   applyVerifiedEvent: applyVerifiedEvent,
+  calculateDistanceReward: calculateDistanceReward,
   createRunSession: createRunSession,
   endRunSession: endRunSession,
   getMissions: getMissions,
