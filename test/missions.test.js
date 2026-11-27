@@ -98,6 +98,15 @@ test('mission categories advance once, reconcile run events, and share the prote
     assert.equal(crossingResult.distanceRewardTargetMeters, 900);
     assert.equal(crossingResult.rewards.length, 3);
     assert.deepEqual(crossingResult.rewards.map(item => item.missionKey), ['dist', 'dist_02', 'dist_03']);
+    assert.deepEqual(crossingResult.rewards.map(item => item.categoryKey), ['distance', 'distance', 'distance']);
+    assert.deepEqual(crossingResult.rewards.map(item => item.targetValue), [300, 600, 900]);
+    assert.deepEqual(crossingResult.rewards.map(item => item.tier), [1, 2, 3]);
+    assert.deepEqual(crossingResult.rewards.map(item => item.rewardCoins), [10, 11, 12]);
+    assert.equal(crossingResult.rewards[0].title, 'Distance Runner');
+    assert.equal(crossingResult.rewards[0].eventType, 'run_distance_m');
+    assert.equal(typeof crossingResult.rewards[0].completionId, 'string');
+    assert.match(crossingResult.rewards[0].completionId, /^\d+$/);
+    assert.notEqual(crossingResult.rewards[0].completionId, crossingResult.rewards[1].completionId);
     assert.equal(crossingResult.categories.find(item => item.categoryKey === 'distance').cumulativeProgress, 910);
     assert.equal(crossingResult.categories.find(item => item.categoryKey === 'distance').currentTier, 4);
     assert.equal(crossingResult.categories.find(item => item.categoryKey === 'distance').completedCount, 3);
@@ -127,22 +136,62 @@ test('mission categories advance once, reconcile run events, and share the prote
     var repeatedPickupResult = await repeatedPickup.json();
     assert.equal(repeatedPickupResult.duplicate, true);
     assert.equal(repeatedPickupResult.nextSequence, 4);
+    var localPickupId = 'local:4294967295-4294967295:pattern:123456:placement:1234567890123456789:cycle:0';
+    assert.ok(localPickupId.length > 64);
+    var localOrbEvent = {
+      eventId: crypto.randomUUID(), type: 'orb_collected', sessionId: run.sessionId, sequence: 4,
+      distanceMeters: 924, pickupId: localPickupId
+    };
+    var localOrb = await post('/api/missions/events', localOrbEvent);
+    assert.equal(localOrb.status, 200);
+    assert.equal((await localOrb.json()).categories.find(item => item.categoryKey === 'orbs').cumulativeProgress, 2);
+    var localPickupKey = crypto.createHash('sha256').update(localPickupId).digest('hex');
+    var localPickupReceipt = (await pool.execute(
+      'SELECT pickup_id AS pickupId FROM mission_event_receipts WHERE user_id = ? AND session_id = ? AND pickup_id = ?',
+      [userId, run.sessionId, localPickupKey]
+    ))[0][0];
+    assert.equal(localPickupReceipt.pickupId, localPickupKey);
+    var repeatedLocalOrb = await post('/api/missions/events', Object.assign({}, localOrbEvent, {
+      eventId: crypto.randomUUID(), sequence: 5
+    }));
+    assert.equal(repeatedLocalOrb.status, 200);
+    assert.equal((await repeatedLocalOrb.json()).duplicate, true);
+    var closeLocalOrb = await post('/api/missions/events', {
+      eventId: crypto.randomUUID(), type: 'orb_collected', sessionId: run.sessionId, sequence: 5,
+      distanceMeters: 925, pickupId: 'local:4294967295-4294967295:pattern:123456:placement:1234567890123456790:cycle:0'
+    });
+    assert.equal(closeLocalOrb.status, 200);
+    assert.equal((await closeLocalOrb.json()).categories.find(item => item.categoryKey === 'orbs').cumulativeProgress, 3);
+    var legacyOrbTooClose = await post('/api/missions/events', {
+      eventId: crypto.randomUUID(), type: 'orb_collected', sessionId: run.sessionId, sequence: 6,
+      distanceMeters: 937, pickupId: 'orb-3'
+    });
+    assert.equal(legacyOrbTooClose.status, 400);
+    assert.equal((await post('/api/missions/events', {
+      eventId: crypto.randomUUID(), type: 'orb_collected', sessionId: run.sessionId, sequence: 6,
+      distanceMeters: 949, pickupId: 'local:not-a-generated-orb-id'
+    })).status, 400);
+    var finalRunDistance = await post('/api/missions/events', {
+      eventId: crypto.randomUUID(), type: 'run_distance_m', sessionId: run.sessionId, sequence: 6,
+      distanceMeters: 936
+    });
+    assert.equal(finalRunDistance.status, 200);
     assert.equal((await post('/api/missions/run-sessions/' + run.sessionId + '/end', {})).status, 200);
     var endedRunEvent = await post('/api/missions/events', {
-      eventId: crypto.randomUUID(), type: 'run_distance_m', sessionId: run.sessionId, sequence: 4, distanceMeters: 930
+      eventId: crypto.randomUUID(), type: 'run_distance_m', sessionId: run.sessionId, sequence: 5, distanceMeters: 950
     });
     assert.equal(endedRunEvent.status, 404);
 
     var orbEventIds = [];
     var finalOrbResult;
-    for (var orbIndex = 0; orbIndex < 14; orbIndex += 1) {
+    for (var orbIndex = 0; orbIndex < 12; orbIndex += 1) {
       var eventId = crypto.randomUUID();
       orbEventIds.push(eventId);
       finalOrbResult = await missionService.applyVerifiedEvent(userId, { type: 'orb_collected', eventId: eventId, delta: 1, source: 'server' });
     }
     assert.equal(finalOrbResult.missionRewardCoins, 10);
     assert.equal(finalOrbResult.categories.find(item => item.categoryKey === 'orbs').currentTier, 2);
-    var repeatedOrb = await missionService.applyVerifiedEvent(userId, { type: 'orb_collected', eventId: orbEventIds[13], delta: 1, source: 'server' });
+    var repeatedOrb = await missionService.applyVerifiedEvent(userId, { type: 'orb_collected', eventId: orbEventIds[11], delta: 1, source: 'server' });
     assert.equal(repeatedOrb.duplicate, true);
     assert.equal(repeatedOrb.categories.find(item => item.categoryKey === 'orbs').cumulativeProgress, 15);
     assert.equal(repeatedOrb.categories.find(item => item.categoryKey === 'orbs').completedCount, 1);
@@ -153,7 +202,7 @@ test('mission categories advance once, reconcile run events, and share the prote
     }), { status: 400 });
 
     var concurrent = await Promise.all([
-      missionService.applyVerifiedEvent(userId, { type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 138, source: 'server' }),
+      missionService.applyVerifiedEvent(userId, { type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 125, source: 'server' }),
       missionService.applyVerifiedEvent(userId, { type: 'run_distance_m', eventId: crypto.randomUUID(), delta: 139, source: 'server' })
     ]);
     assert.equal(concurrent.reduce((sum, item) => sum + item.missionRewardCoins, 0), 13);

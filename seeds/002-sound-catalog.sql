@@ -12,8 +12,8 @@ INSERT INTO sounds (sound_key, name, asset_path, sound_type, synth_key, volume, 
   ('chat', 'Chat', NULL, 'synth', 'chat', 1.000, 1, JSON_OBJECT('events', JSON_ARRAY(JSON_OBJECT('kind', 'oscillator', 'frequency', 1000, 'durationMs', 60, 'type', 'sine', 'volume', 0.06, 'delayMs', 0))), 60),
   ('err', 'Error', NULL, 'synth', 'err', 1.000, 1, JSON_OBJECT('events', JSON_ARRAY(JSON_OBJECT('kind', 'oscillator', 'frequency', 150, 'durationMs', 200, 'type', 'square', 'volume', 0.06, 'delayMs', 0))), 200),
   ('hit', 'Hit', NULL, 'synth', 'hit', 1.000, 1, JSON_OBJECT('events', JSON_ARRAY(JSON_OBJECT('kind', 'noise', 'durationMs', 80, 'volume', 0.1, 'delayMs', 0), JSON_OBJECT('kind', 'oscillator', 'frequency', 250, 'durationMs', 80, 'type', 'square', 'volume', 0.05, 'delayMs', 0))), 80)
-ON DUPLICATE KEY UPDATE name = VALUES(name), asset_path = VALUES(asset_path), sound_type = VALUES(sound_type), synth_key = VALUES(synth_key), volume = VALUES(volume), is_active = VALUES(is_active), recipe_json = VALUES(recipe_json), duration_ms = VALUES(duration_ms);
+ON DUPLICATE KEY UPDATE id = id;
 
 INSERT INTO music_sequences (sequence_key, name, interval_ms, sequence_json) VALUES
   ('background', 'Bubble Runner background music', 300, JSON_OBJECT('notes', JSON_ARRAY(110, 165, 220, 165, 131, 196, 262, 196), 'noteDurationMs', 350, 'type', 'triangle', 'volume', 0.035, 'arena', JSON_OBJECT('frequencyMultiplier', 1.2, 'bassEvery', 4, 'bassFrequency', 55, 'bassDurationMs', 200, 'bassType', 'square', 'bassVolume', 0.04)))
-ON DUPLICATE KEY UPDATE name = VALUES(name), interval_ms = VALUES(interval_ms), sequence_json = VALUES(sequence_json);
+ON DUPLICATE KEY UPDATE id = id;

@@ -2,10 +2,12 @@ var crypto = require('crypto');
 
 var MIN_CHUNK_INDEX = 0;
 var MAX_CHUNK_INDEX = 100000;
-var OBSTACLE_SLOTS = 3;
+var CHECKPOINT_INTERVAL = 32;
+var MAX_CHECKPOINTS = 4096;
+var MAX_PATTERN_ADVANCE = 10000;
 
-function createRandom(seed, generatorVersion, chunkIndex) {
-  var digest = crypto.createHash('sha256').update(String(seed) + ':' + generatorVersion + ':' + chunkIndex).digest();
+function createRandom(seed, generatorVersion, namespace, ordinal) {
+  var digest = crypto.createHash('sha256').update(String(seed) + ':' + generatorVersion + ':' + namespace + ':' + ordinal).digest();
   var state = digest.readUInt32LE(0) || 0x6d2b79f5;
   return function() {
     state ^= state << 13;
@@ -15,29 +17,210 @@ function createRandom(seed, generatorVersion, chunkIndex) {
   };
 }
 
-function generateChunk(world, chunkIndex) {
-  if (!world || typeof world.seed !== 'string' || typeof world.generatorVersion !== 'string') throw new TypeError('A world seed and generator version are required.');
-  if (!Number.isInteger(chunkIndex) || chunkIndex < MIN_CHUNK_INDEX || chunkIndex > MAX_CHUNK_INDEX) throw new RangeError('Chunk index is outside the supported range.');
-  var config = world.config;
-  if (!config || !Number.isInteger(config.chunkWidth) || config.chunkWidth < 256 || !Array.isArray(config.supportedPatterns) || config.supportedPatterns.length !== 2 || !Number.isFinite(config.orbChance) || config.orbChance < 0 || config.orbChance > 1) throw new TypeError('The world uses an unsupported generation profile.');
-  var totalWeight = config.supportedPatterns.reduce(function(total, pattern) { return total + pattern.weight; }, 0);
-  if (totalWeight !== 100 || config.supportedPatterns.some(pattern => !Number.isFinite(pattern.weight) || pattern.weight <= 0 || !Number.isFinite(pattern.height) || !Number.isFinite(pattern.damage))) throw new TypeError('Supported pattern weights must total 100.');
-  var random = createRandom(world.seed, world.generatorVersion, chunkIndex);
-  var startX = chunkIndex * config.chunkWidth;
-  var objects = [];
-  for (var slot = 0; slot < OBSTACLE_SLOTS; slot += 1) {
-    var patternRoll = random() * totalWeight;
-    var pattern = config.supportedPatterns.find(function(item) {
-      patternRoll -= item.weight;
-      return patternRoll < 0;
-    }) || config.supportedPatterns[config.supportedPatterns.length - 1];
-    var x = startX + 120 + slot * 300 + Math.floor(random() * 40);
-    objects.push({ id: world.id + ':chunk:' + chunkIndex + ':spike:' + slot, type: 'spike', x: x, height: pattern.height, damage: pattern.damage, pattern: pattern.key });
-    if (random() < config.orbChance) {
-      objects.push({ id: world.id + ':chunk:' + chunkIndex + ':orb:' + slot + ':cycle:0', type: 'orb', x: x + 150, heightAboveGround: 60 + Math.floor(random() * 110), spawnCycle: 0 });
-    }
+function activePatterns(world) {
+  var patterns = world.config && world.config.patterns;
+  if (!Array.isArray(patterns)) throw new TypeError('The world has no validated generation patterns.');
+  var active = patterns.filter(function(pattern) {
+    return pattern && pattern.isActive !== false && Number.isFinite(Number(pattern.weight)) && Number(pattern.weight) > 0;
+  }).slice().sort(function(left, right) { return left.patternKey.localeCompare(right.patternKey); });
+  var totalWeight = active.reduce(function(total, pattern) { return total + Number(pattern.weight); }, 0);
+  if (!active.length || !Number.isFinite(totalWeight) || totalWeight <= 0) throw new TypeError('The world has no active positive-weight generation patterns.');
+  if (active.some(function(pattern) { return !Number.isFinite(Number(pattern.width)) || Number(pattern.width) < 1 || Number(pattern.width) > 10000; })) {
+    throw new TypeError('Generation pattern widths must be between 1 and 10000 pixels.');
   }
-  return { worldId: world.id, generatorVersion: world.generatorVersion, chunkIndex: chunkIndex, startX: startX, width: config.chunkWidth, objects: objects };
+  return { patterns: active, totalWeight: totalWeight };
 }
 
-module.exports = { generateChunk: generateChunk, MIN_CHUNK_INDEX: MIN_CHUNK_INDEX, MAX_CHUNK_INDEX: MAX_CHUNK_INDEX };
+function choosePattern(world, ordinal, active) {
+  var random = createRandom(world.seed, world.generatorVersion, 'pattern-choice', ordinal);
+  var roll = random() * active.totalWeight;
+  for (var pattern of active.patterns) {
+    roll -= Number(pattern.weight);
+    if (roll < 0) return pattern;
+  }
+  return active.patterns[active.patterns.length - 1];
+}
+
+function getPatternIndex(world) {
+  if (!world.patternIndex) {
+    world.patternIndex = {
+      checkpoints: [{ nextOrdinal: 0, nextX: world.config.safeWidth }]
+    };
+  }
+  return world.patternIndex;
+}
+
+function checkpointFor(index, targetX) {
+  var selected = index.checkpoints[0];
+  index.checkpoints.forEach(function(checkpoint) {
+    if (checkpoint.nextX <= targetX && checkpoint.nextX >= selected.nextX) selected = checkpoint;
+  });
+  return selected;
+}
+
+function saveCheckpoint(index, checkpoint) {
+  if (index.checkpoints[index.checkpoints.length - 1].nextOrdinal === checkpoint.nextOrdinal) return;
+  index.checkpoints.push(checkpoint);
+  if (index.checkpoints.length > MAX_CHECKPOINTS) index.checkpoints.splice(1, index.checkpoints.length - MAX_CHECKPOINTS);
+}
+
+function definitionFor(world, objectKey) {
+  var definition = world.config.definitions.find(function(item) { return item.objectKey === objectKey; });
+  if (!definition || !definition.isActive) throw new TypeError('Pattern references unavailable object definition ' + objectKey + '.');
+  return definition;
+}
+
+function runtimeObject(world, pattern, ordinal, placement, definition, patternStartX, slotKey) {
+  var properties = Object.assign({}, definition.properties || {}, placement.properties || {});
+  var width = Number(placement.width || definition.width);
+  var height = Number(placement.height || definition.height);
+  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) throw new TypeError('Pattern placement has invalid dimensions.');
+  var x = patternStartX + Number(placement.x);
+  var y = Number(placement.y);
+  var id = world.id + ':pattern:' + ordinal + ':placement:' + slotKey + (definition.categoryKey === 'collectible' ? ':cycle:0' : '');
+  var common = {
+    id: id,
+    objectKey: definition.objectKey,
+    patternKey: pattern.patternKey,
+    patternOrdinal: ordinal,
+    x: x,
+    y: y,
+    width: width,
+    height: height,
+    color: definition.color,
+    collision: definition.isSolid || definition.isHazard,
+    renderType: definition.renderType
+  };
+  if (definition.categoryKey === 'hazard') {
+    return Object.assign(common, {
+      type: 'spike',
+      centerX: x + width / 2,
+      heightAboveGround: y,
+      damage: Number(properties.damage) || 0
+    });
+  }
+  if (definition.categoryKey === 'collectible') {
+    return Object.assign(common, {
+      type: 'orb',
+      centerX: x + width / 2,
+      centerY: y + height / 2,
+      heightAboveGround: y + height / 2,
+      spawnCycle: 0,
+      coinReward: Number(properties.coinReward) || 1
+    });
+  }
+  if (definition.categoryKey === 'platform') {
+    return Object.assign(common, {
+      type: 'platform',
+      isSolid: Boolean(definition.isSolid),
+      oneWay: Boolean(properties.oneWay),
+      properties: properties
+    });
+  }
+  throw new TypeError('Pattern object behavior is unsupported for ' + definition.objectKey + '.');
+}
+
+function fixedPatternObjects(world, pattern, ordinal, patternStartX) {
+  return pattern.placements.map(function(placement) {
+    var definition = definitionFor(world, placement.objectKey);
+    return runtimeObject(world, pattern, ordinal, placement, definition, patternStartX, placement.id);
+  });
+}
+
+function proceduralPatternObjects(world, pattern, ordinal, patternStartX) {
+  var rules = pattern.pattern;
+  var keys = rules.hazardKeys;
+  var weights = rules.hazardWeights.map(Number);
+  var totalWeight = weights.reduce(function(total, weight) { return total + weight; }, 0);
+  if (!Array.isArray(keys) || !keys.length || keys.length !== weights.length || !Number.isFinite(totalWeight) || totalWeight <= 0) {
+    throw new TypeError('Procedural pattern choices are invalid.');
+  }
+  var contentRandom = createRandom(world.seed, world.generatorVersion, 'pattern-content', ordinal);
+  var hazardRoll = contentRandom() * totalWeight;
+  var hazardKey = keys[keys.length - 1];
+  for (var index = 0; index < keys.length; index += 1) {
+    hazardRoll -= weights[index];
+    if (hazardRoll < 0) { hazardKey = keys[index]; break; }
+  }
+  var hazardDefinition = definitionFor(world, hazardKey);
+  var hazardX = Number(rules.xMin) + Math.floor(contentRandom() * (Number(rules.xMax) - Number(rules.xMin) + 1));
+  var objects = [runtimeObject(world, pattern, ordinal, {
+    objectKey: hazardKey,
+    x: hazardX,
+    y: Number(rules.y),
+    width: hazardDefinition.width,
+    height: hazardDefinition.height,
+    properties: hazardDefinition.properties
+  }, hazardDefinition, patternStartX, 'hazard')];
+  var orbRandom = createRandom(world.seed, world.generatorVersion, 'pattern-orb', ordinal);
+  if (orbRandom() < Number(rules.orbChance)) {
+    var orbDefinition = definitionFor(world, 'orb_cyan');
+    var centerY = Number(rules.orbCenterYMin) + Math.floor(orbRandom() * (Number(rules.orbCenterYMax) - Number(rules.orbCenterYMin) + 1));
+    objects.push(runtimeObject(world, pattern, ordinal, {
+      objectKey: 'orb_cyan',
+      x: Number(rules.orbX) - Number(orbDefinition.width) / 2,
+      y: centerY - Number(orbDefinition.height) / 2,
+      width: orbDefinition.width,
+      height: orbDefinition.height,
+      properties: orbDefinition.properties
+    }, orbDefinition, patternStartX, 'orb'));
+  }
+  return objects;
+}
+
+function generateChunk(world, chunkIndex) {
+  if (!world || typeof world.id !== 'string' || typeof world.seed !== 'string' || typeof world.generatorVersion !== 'string') {
+    throw new TypeError('A world ID, seed, and generator version are required.');
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < MIN_CHUNK_INDEX || chunkIndex > MAX_CHUNK_INDEX) throw new RangeError('Chunk index is outside the supported range.');
+  var config = world.config;
+  if (!config || !Number.isInteger(config.chunkWidth) || config.chunkWidth !== 1024 || !Number.isFinite(config.safeWidth) || config.safeWidth !== 300 || !Array.isArray(config.definitions)) {
+    throw new TypeError('The world uses an invalid configuration snapshot.');
+  }
+  var active = activePatterns(world);
+  var startX = chunkIndex * config.chunkWidth;
+  var endX = startX + config.chunkWidth;
+  var maxPatternWidth = active.patterns.reduce(function(width, pattern) { return Math.max(width, Number(pattern.width)); }, 0);
+  var index = getPatternIndex(world);
+  var checkpoint = checkpointFor(index, Math.max(config.safeWidth, startX - maxPatternWidth));
+  var ordinal = checkpoint.nextOrdinal;
+  var patternStartX = checkpoint.nextX;
+  var objects = [];
+  var advanced = 0;
+
+  while (patternStartX < endX) {
+    if (advanced >= MAX_PATTERN_ADVANCE) throw new RangeError('Requested chunk is too far ahead to generate safely.');
+    var pattern = choosePattern(world, ordinal, active);
+    var patternEndX = patternStartX + Number(pattern.width);
+    if (patternEndX > startX && patternStartX < endX) {
+      var generated = pattern.patternType === 'procedural'
+        ? proceduralPatternObjects(world, pattern, ordinal, patternStartX)
+        : fixedPatternObjects(world, pattern, ordinal, patternStartX);
+      generated.forEach(function(item) {
+        if (item.x < endX && item.x + item.width > startX) objects.push(item);
+      });
+    }
+    ordinal += 1;
+    patternStartX = patternEndX;
+    advanced += 1;
+    if (ordinal % CHECKPOINT_INTERVAL === 0) saveCheckpoint(index, { nextOrdinal: ordinal, nextX: patternStartX });
+  }
+  objects.sort(function(left, right) { return left.x - right.x || left.id.localeCompare(right.id); });
+  return {
+    worldId: world.id,
+    generatorVersion: world.generatorVersion,
+    snapshotId: config.snapshotId,
+    chunkIndex: chunkIndex,
+    startX: startX,
+    width: config.chunkWidth,
+    objects: objects
+  };
+}
+
+module.exports = {
+  generateChunk: generateChunk,
+  MIN_CHUNK_INDEX: MIN_CHUNK_INDEX,
+  MAX_CHUNK_INDEX: MAX_CHUNK_INDEX,
+  createRandom: createRandom,
+  activePatterns: activePatterns
+};

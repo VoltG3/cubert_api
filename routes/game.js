@@ -73,6 +73,27 @@ router.get('/profile', async function(req, res) {
   }
 });
 
+router.get('/arena-settings', async function(req, res) {
+  try {
+    var rows = (await pool.execute('SELECT arena_key AS arenaKey, max_hp AS maxHp, respawn_delay_ms AS respawnDelayMs, spawn_protection_ms AS spawnProtectionMs, configuration_version AS configurationVersion FROM arena_settings WHERE arena_key = ?', ['arena']))[0];
+    if (!rows[0]) return res.status(404).json({ error: 'Arena settings were not found.' });
+    res.set('Cache-Control', 'no-store').json(rows[0]);
+  } catch (error) {
+    console.error('Arena settings load error:', error.message);
+    res.status(500).json({ error: 'Failed to load arena settings.' });
+  }
+});
+
+router.get('/weapon-settings', async function(req, res) {
+  try {
+    var rows = (await pool.execute('SELECT w.weapon_key AS weaponKey, b.max_charges AS maxCharges, b.recharge_ms AS rechargeMs, b.attack_cooldown_ms AS attackCooldownMs, b.effect_duration_ms AS effectDurationMs, b.activation_delay_ms AS activationDelayMs, v.effect_key AS effectKey, v.cosmetic_effect_key AS cosmeticEffectKey FROM weapons w JOIN weapon_behavior_settings b ON b.weapon_id = w.id JOIN weapon_visual_settings v ON v.weapon_id = w.id WHERE w.is_active = 1 ORDER BY w.sort_order, w.id'))[0];
+    res.set('Cache-Control', 'no-store').json({ data: rows });
+  } catch (error) {
+    console.error('Weapon settings load error:', error.message);
+    res.status(500).json({ error: 'Failed to load weapon settings.' });
+  }
+});
+
 router.put('/profile', async function(req, res) {
   var playerColor = req.body && req.body.playerColor;
   if (typeof playerColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(playerColor)) {

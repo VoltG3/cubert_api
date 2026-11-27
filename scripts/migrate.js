@@ -47,6 +47,63 @@ async function ensureMissionCategoryRelations(connection) {
   }
 }
 
+async function ensureWorldCatalogSchema(connection, statements) {
+  async function columns(table) {
+    return (await connection.query(
+      'SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?',
+      [table]
+    ))[0].map(function(row) { return row.COLUMN_NAME || row.column_name; });
+  }
+  async function indexes(table) {
+    return (await connection.query(
+      'SELECT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ?',
+      [table]
+    ))[0].map(function(row) { return row.INDEX_NAME || row.index_name; });
+  }
+  async function addColumn(table, column, definition) {
+    if (!(await columns(table)).includes(column)) await connection.query('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' ' + definition);
+  }
+  async function addIndex(table, name, definition) {
+    if (!(await indexes(table)).includes(name)) await connection.query('ALTER TABLE ' + table + ' ADD ' + definition);
+  }
+  async function hasConstraint(table, name) {
+    var rows = (await connection.query(
+      'SELECT constraint_name FROM information_schema.table_constraints WHERE constraint_schema = DATABASE() AND table_name = ? AND constraint_name = ?',
+      [table, name]
+    ))[0];
+    return rows.length > 0;
+  }
+
+  await addColumn('game_levels', 'music_sequence_id', 'BIGINT UNSIGNED NULL');
+  await addColumn('game_levels', 'version', 'INT UNSIGNED NOT NULL DEFAULT 1');
+  await addColumn('game_levels', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+  await addIndex('game_levels', 'ix_game_levels_music_sequence', 'KEY ix_game_levels_music_sequence (music_sequence_id)');
+  if (!(await hasConstraint('game_levels', 'fk_game_levels_music_sequence'))) {
+    await connection.query('ALTER TABLE game_levels ADD CONSTRAINT fk_game_levels_music_sequence FOREIGN KEY (music_sequence_id) REFERENCES music_sequences (id) ON DELETE SET NULL');
+  }
+
+  await addColumn('generation_patterns', 'width', 'DECIMAL(10,2) NOT NULL DEFAULT 300');
+  await addColumn('generation_patterns', 'pattern_type', "ENUM('fixed', 'procedural') NOT NULL DEFAULT 'fixed'");
+  await addColumn('generation_patterns', 'version', 'INT UNSIGNED NOT NULL DEFAULT 1');
+  if (await hasConstraint('generation_patterns', 'chk_generation_patterns_weight')) {
+    await connection.query('ALTER TABLE generation_patterns DROP CHECK chk_generation_patterns_weight');
+  }
+
+  await addColumn('level_object_placements', 'spawn_key', 'VARCHAR(64) NULL');
+  await addColumn('level_object_placements', 'relative_to_placement_id', 'BIGINT UNSIGNED NULL');
+  await addColumn('level_object_placements', 'relative_offset_x', 'DECIMAL(12,2) NOT NULL DEFAULT 0');
+  await addColumn('level_object_placements', 'relative_offset_y', 'DECIMAL(12,2) NOT NULL DEFAULT 0');
+  await addIndex('level_object_placements', 'uq_level_placement_spawn', 'UNIQUE KEY uq_level_placement_spawn (level_id, spawn_key)');
+  await addIndex('level_object_placements', 'ix_level_placement_relative', 'KEY ix_level_placement_relative (relative_to_placement_id)');
+  if (!(await hasConstraint('level_object_placements', 'fk_level_placement_relative'))) {
+    await connection.query('ALTER TABLE level_object_placements ADD CONSTRAINT fk_level_placement_relative FOREIGN KEY (relative_to_placement_id) REFERENCES level_object_placements (id) ON DELETE SET NULL');
+  }
+
+  var createPatternPlacements = statements.find(function(statement) { return statement.startsWith('CREATE TABLE IF NOT EXISTS generation_pattern_placements'); });
+  if (!createPatternPlacements) throw new Error('World catalog migration is missing generation_pattern_placements.');
+  await connection.query(createPatternPlacements);
+}
+
 async function ensureLegacyCompletionProvenance(connection) {
   var checks = (await connection.query(
     'SELECT check_clause FROM information_schema.check_constraints WHERE constraint_schema = DATABASE() AND constraint_name = \'chk_player_mission_completion_provenance\''
@@ -86,14 +143,19 @@ async function validateMissionCategories(connection) {
 
 async function apply(connection, filename) {
   if (filename === '009-legacy-progress-completions.sql') await ensureLegacyCompletionProvenance(connection);
-  for (var statement of statementsFor(filename)) {
-    if (filename === '005-sound-recipes.sql' && statement.startsWith('ALTER TABLE sounds')) {
-      await ensureSoundColumns(connection, statement);
-    } else if (filename === '008-mission-categories.sql' && statement.startsWith('CREATE TABLE IF NOT EXISTS mission_categories')) {
-      await connection.query(statement);
-      await ensureMissionCategoryColumns(connection);
-    } else {
-      await connection.query(statement);
+  var statements = statementsFor(filename);
+  if (filename === '010-world-catalog-schema.sql') {
+    await ensureWorldCatalogSchema(connection, statements);
+  } else {
+    for (var statement of statements) {
+      if (filename === '005-sound-recipes.sql' && statement.startsWith('ALTER TABLE sounds')) {
+        await ensureSoundColumns(connection, statement);
+      } else if (filename === '008-mission-categories.sql' && statement.startsWith('CREATE TABLE IF NOT EXISTS mission_categories')) {
+        await connection.query(statement);
+        await ensureMissionCategoryColumns(connection);
+      } else {
+        await connection.query(statement);
+      }
     }
   }
   if (filename === '008-mission-categories.sql') {

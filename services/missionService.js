@@ -27,6 +27,17 @@ function isEventId(value) {
   return typeof value === 'string' && /^[a-zA-Z0-9-]{8,64}$/.test(value);
 }
 
+function isLocalPatternPickupId(value) {
+  return typeof value === 'string' && /^local:\d+-\d+:pattern:\d+:placement:(?:\d+|orb):cycle:0$/.test(value);
+}
+
+function normalizePickupId(value) {
+  if (typeof value !== 'string') return null;
+  if (/^orb-[a-zA-Z0-9-]{1,48}$/.test(value)) return value;
+  if (!isLocalPatternPickupId(value)) return null;
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
 async function ensureWallet(connection, userId) {
   await connection.execute(
     'INSERT IGNORE INTO player_progress (user_id, coins, player_inventory, player_equpement, player_missions, multiplayer_sessions) VALUES (?, 0, JSON_ARRAY(), JSON_OBJECT(), JSON_OBJECT(), JSON_ARRAY())',
@@ -194,7 +205,7 @@ async function applyProgressEvents(connection, userId, eventId, changes, extraCo
         [cumulativeProgress, userId, category.id]
       );
       var definitions = (await connection.execute(
-        'SELECT id, mission_key AS missionKey, target_value AS targetValue, reward_coins AS rewardCoins, tier FROM mission_definitions WHERE category_id = ? AND is_active = 1 ORDER BY tier FOR UPDATE',
+        'SELECT id, mission_key AS missionKey, title, event_type AS eventType, target_value AS targetValue, reward_coins AS rewardCoins, tier FROM mission_definitions WHERE category_id = ? AND is_active = 1 ORDER BY tier FOR UPDATE',
         [category.id]
       ))[0];
       for (var definition of definitions) {
@@ -215,7 +226,17 @@ async function applyProgressEvents(connection, userId, eventId, changes, extraCo
         ))[0];
         if (historyInsert.affectedRows === 1) {
           rewardCoins += Number(definition.rewardCoins);
-          rewards.push({ missionKey: definition.missionKey, rewardCoins: Number(definition.rewardCoins), completionSequence: 1, tier: Number(definition.tier) });
+          rewards.push({
+            completionId: String(historyInsert.insertId),
+            missionKey: definition.missionKey,
+            categoryKey: category.categoryKey,
+            title: definition.title,
+            eventType: definition.eventType,
+            targetValue: Number(definition.targetValue),
+            rewardCoins: Number(definition.rewardCoins),
+            completionSequence: 1,
+            tier: Number(definition.tier)
+          });
           affectedMissions.add(definition.missionKey);
         } else {
           var priorHistory = (await connection.execute(
@@ -303,55 +324,58 @@ async function recordRunEvent(userId, event) {
   if (!event || !RUN_EVENT_TYPES.has(event.type) || !isEventId(event.eventId) || !/^[0-9a-f-]{36}$/i.test(event.sessionId || '') || !Number.isSafeInteger(event.sequence) || event.sequence < 1 || !Number.isSafeInteger(event.distanceMeters) || event.distanceMeters < 0 || event.distanceMeters > 100000) {
     throw serviceError(400, 'Run event is invalid.');
   }
-  if (event.type === 'orb_collected' && (typeof event.pickupId !== 'string' || !/^orb-[a-zA-Z0-9-]{1,48}$/.test(event.pickupId))) {
+  var localPatternPickup = event.type === 'orb_collected' && isLocalPatternPickupId(event.pickupId);
+  var pickupId = event.type === 'orb_collected' ? normalizePickupId(event.pickupId) : event.pickupId;
+  if (event.type === 'orb_collected' && pickupId === null) {
     throw serviceError(400, 'Orb pickup identifier is invalid.');
   }
+  var normalizedEvent = event.type === 'orb_collected' ? Object.assign({}, event, { pickupId: pickupId }) : event;
   return withTransaction(async function(connection) {
     await ensureWallet(connection, userId);
-    if (await receiptExists(connection, userId, event)) return finishDuplicateRunEvent(connection, userId, event);
+    if (await receiptExists(connection, userId, normalizedEvent)) return finishDuplicateRunEvent(connection, userId, normalizedEvent);
     var sessionRows = (await connection.execute(
       'SELECT last_sequence AS lastSequence, distance_meters AS distanceMeters, last_orb_distance_meters AS lastOrbDistanceMeters, TIMESTAMPDIFF(MICROSECOND, started_at, NOW()) / 1000000 AS elapsedSeconds FROM mission_run_sessions WHERE session_id = ? AND user_id = ? AND ended_at IS NULL AND started_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR) FOR UPDATE',
-      [event.sessionId, userId]
+      [normalizedEvent.sessionId, userId]
     ))[0];
     var session = sessionRows[0];
     if (!session) throw serviceError(404, 'Bubble Run session is unavailable.');
-    if (event.sequence !== Number(session.lastSequence) + 1) throw serviceError(409, 'Run event sequence is out of date.');
+    if (normalizedEvent.sequence !== Number(session.lastSequence) + 1) throw serviceError(409, 'Run event sequence is out of date.');
     var priorDistance = Number(session.distanceMeters);
-    var newDistance = event.distanceMeters;
+    var newDistance = normalizedEvent.distanceMeters;
     var maxDistance = Math.floor(Number(session.elapsedSeconds) * 50 + 2);
     if (newDistance < priorDistance || newDistance > maxDistance) throw serviceError(400, 'Run distance is not plausible.');
     var deltaDistance = newDistance - priorDistance;
-    if (event.type === 'run_distance_m' && deltaDistance <= 0) throw serviceError(400, 'Run distance must move forward.');
-    if (event.type === 'orb_collected') {
+    if (normalizedEvent.type === 'run_distance_m' && deltaDistance <= 0) throw serviceError(400, 'Run distance must move forward.');
+    if (normalizedEvent.type === 'orb_collected' && !localPatternPickup) {
       var minimumOrbDistance = session.lastOrbDistanceMeters === null
         ? 50
         : Number(session.lastOrbDistanceMeters) + 13;
       if (newDistance < minimumOrbDistance) throw serviceError(400, 'Orb pickup distance is not plausible.');
     }
     var accepted = await insertReceipt(connection, userId, {
-      eventId: event.eventId,
-      type: event.type,
-      sessionId: event.sessionId,
-      pickupId: event.pickupId,
-      summary: { sequence: event.sequence, distanceMeters: newDistance }
+      eventId: normalizedEvent.eventId,
+      type: normalizedEvent.type,
+      sessionId: normalizedEvent.sessionId,
+      pickupId: normalizedEvent.pickupId,
+      summary: { sequence: normalizedEvent.sequence, distanceMeters: newDistance }
     });
-    if (!accepted) return finishDuplicateRunEvent(connection, userId, event);
+    if (!accepted) return finishDuplicateRunEvent(connection, userId, normalizedEvent);
 
     var changes = [];
     if (deltaDistance > 0) changes.push({ type: 'run_distance_m', delta: deltaDistance });
-    if (event.type === 'orb_collected') changes.push({ type: 'orb_collected', delta: 1 });
+    if (normalizedEvent.type === 'orb_collected') changes.push({ type: 'orb_collected', delta: 1 });
     var distanceReward = calculateDistanceReward(priorDistance, newDistance);
-    var extraCoins = distanceReward.coins + (event.type === 'orb_collected' ? 1 : 0);
-    var processing = await applyProgressEvents(connection, userId, event.eventId, changes, extraCoins);
+    var extraCoins = distanceReward.coins + (normalizedEvent.type === 'orb_collected' ? 1 : 0);
+    var processing = await applyProgressEvents(connection, userId, normalizedEvent.eventId, changes, extraCoins);
     processing.distanceRewardCoins = distanceReward.coins;
     processing.distanceMilestones = distanceReward.milestones;
     processing.distanceRewardTargetMeters = distanceReward.targetMeters;
     await connection.execute(
       'UPDATE mission_run_sessions SET last_sequence = ?, distance_meters = ?, last_event_at = NOW(), last_orb_distance_meters = IF(? = 1, ?, last_orb_distance_meters), last_orb_at = IF(? = 1, NOW(), last_orb_at) WHERE session_id = ? AND user_id = ?',
-      [event.sequence, newDistance, event.type === 'orb_collected' ? 1 : 0, newDistance, event.type === 'orb_collected' ? 1 : 0, event.sessionId, userId]
+      [normalizedEvent.sequence, newDistance, normalizedEvent.type === 'orb_collected' ? 1 : 0, newDistance, normalizedEvent.type === 'orb_collected' ? 1 : 0, normalizedEvent.sessionId, userId]
     );
     var result = await finishResult(connection, userId, processing, false);
-    result.nextSequence = event.sequence + 1;
+    result.nextSequence = normalizedEvent.sequence + 1;
     result.sessionDistanceMeters = newDistance;
     return result;
   });

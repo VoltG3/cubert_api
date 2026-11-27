@@ -1,18 +1,8 @@
 var crypto = require('crypto');
 var { generateChunk, MIN_CHUNK_INDEX, MAX_CHUNK_INDEX } = require('./chunkGenerator');
+var { deepFreeze, GENERATOR_VERSION } = require('./worldConfig');
 
 var GRACE_PERIOD_MS = 60 * 1000;
-var WORLD_CONFIG = Object.freeze({
-  profileId: 'supported-spikes-v1',
-  profileVersion: 1,
-  generatorVersion: 'cubert-chunks-v1',
-  chunkWidth: 1024,
-  supportedPatterns: Object.freeze([
-    Object.freeze({ key: 'low-spike', weight: 50, height: 18, damage: 25 }),
-    Object.freeze({ key: 'high-spike', weight: 50, height: 44, damage: 30 })
-  ]),
-  orbChance: 0.55
-});
 
 function WorldManager({ roomRegistry, onChange, now, setTimeoutFn, clearTimeoutFn, seedFactory, gracePeriodMs } = {}) {
   this.roomRegistry = roomRegistry;
@@ -29,9 +19,14 @@ WorldManager.prototype.get = function(roomId) {
   return this.worlds.get(roomId) || null;
 };
 
-WorldManager.prototype.join = function(roomId, visibility) {
+WorldManager.prototype.join = function(roomId, visibility, configuration) {
   var world = this.worlds.get(roomId);
   if (!world) {
+    if (!configuration || configuration.generatorVersion !== GENERATOR_VERSION || typeof configuration.snapshotId !== 'string' ||
+      !Array.isArray(configuration.levels) || !Array.isArray(configuration.patterns) || !Array.isArray(configuration.definitions)) {
+      throw new TypeError('A validated world configuration snapshot is required to create a world.');
+    }
+    var configSnapshot = deepFreeze(JSON.parse(JSON.stringify(configuration)));
     world = {
       id: crypto.randomUUID(),
       roomId: roomId,
@@ -39,10 +34,9 @@ WorldManager.prototype.join = function(roomId, visibility) {
       status: 'active',
       resetAt: null,
       createdAt: this.now(),
-      generatorVersion: WORLD_CONFIG.generatorVersion,
-      profileId: WORLD_CONFIG.profileId,
-      profileVersion: WORLD_CONFIG.profileVersion,
-      config: WORLD_CONFIG,
+      generatorVersion: configSnapshot.generatorVersion,
+      snapshotId: configSnapshot.snapshotId,
+      config: configSnapshot,
       visibility: visibility || 'public',
       pendingOrbs: new Map(),
       collectedOrbs: new Map(),
@@ -94,13 +88,8 @@ WorldManager.prototype.bootstrap = function(roomId) {
     worldId: world.id,
     seed: world.seed,
     generatorVersion: world.generatorVersion,
-    profileId: world.profileId,
-    profileVersion: world.profileVersion,
-    config: {
-      chunkWidth: world.config.chunkWidth,
-      supportedPatterns: world.config.supportedPatterns.map(pattern => ({ ...pattern })),
-      orbChance: world.config.orbChance
-    },
+    snapshotId: world.snapshotId,
+    config: world.config,
     collectedOrbIds: Array.from(world.collectedOrbs.keys()),
     status: world.status,
     resetAt: world.resetAt === null ? null : new Date(world.resetAt).toISOString(),
@@ -110,14 +99,14 @@ WorldManager.prototype.bootstrap = function(roomId) {
 
 WorldManager.prototype.reserveOrb = function(roomId, worldId, orbId, player) {
   var world = this.worlds.get(roomId);
-  if (!world || world.id !== worldId || typeof orbId !== 'string' || !player || player.scene !== 'run' ||
-    !Number.isFinite(player.x) || !Number.isFinite(player.y)) return { error: 'Orb is not available.' };
+  if (!world || world.id !== worldId || typeof orbId !== 'string' || !player) return { error: 'Orb is not available.' };
 
   var collected = world.collectedOrbs.get(orbId);
   if (collected) {
     if (collected.userId === String(player.id)) return { collected: true, userId: collected.userId, result: collected.result };
-    return { error: 'Orb is not available.' };
+    return { alreadyCollected: true, userId: collected.userId };
   }
+  if (player.scene !== 'run' || !Number.isFinite(player.x) || !Number.isFinite(player.y)) return { error: 'Orb is not available.' };
   var pendingUserId = world.pendingOrbs.get(orbId);
   if (pendingUserId) return { pending: true };
 
@@ -128,7 +117,7 @@ WorldManager.prototype.reserveOrb = function(roomId, worldId, orbId, player) {
   for (var chunkIndex = firstIndex; chunkIndex <= lastIndex && !orb; chunkIndex += 1) {
     orb = generateChunk(world, chunkIndex).objects.find(object => object.type === 'orb' && object.id === orbId) || null;
   }
-  if (!orb || Math.hypot(orb.x - player.x, orb.heightAboveGround - player.y) > 32) return { error: 'Orb is not available.' };
+  if (!orb || Math.hypot(orb.centerX - player.x, orb.heightAboveGround - player.y) > 32) return { error: 'Orb is not available.' };
 
   world.pendingOrbs.set(orbId, String(player.id));
   return { world: world, orb: orb };
@@ -163,4 +152,4 @@ WorldManager.prototype.shutdown = function() {
   this.worlds.clear();
 };
 
-module.exports = { WorldManager: WorldManager, GRACE_PERIOD_MS: GRACE_PERIOD_MS, WORLD_CONFIG: WORLD_CONFIG };
+module.exports = { WorldManager: WorldManager, GRACE_PERIOD_MS: GRACE_PERIOD_MS };

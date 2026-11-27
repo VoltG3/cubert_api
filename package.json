@@ -6,7 +6,7 @@
     "start": "node ./bin/www",
     "db:migrate": "node ./scripts/migrate.js",
     "db:seed": "node ./scripts/seed.js",
-    "test": "node --test test/auth.test.js test/progress.test.js test/game.test.js test/catalog.test.js test/profile.test.js test/missions.test.js test/sql.test.js test/shared-world.test.js"
+    "test": "node --test test/auth.test.js test/progress.test.js test/game.test.js test/arenaManager.test.js test/arenaCombat.test.js test/weaponEnergyManager.test.js test/weaponConfiguration.test.js test/adminSettings.test.js test/catalog.test.js test/profile.test.js test/missions.test.js test/sql.test.js test/shared-world.test.js test/world-config.test.js test/chunk-generator.test.js"
   },
   "dependencies": {
     "cookie-parser": "~1.4.4",

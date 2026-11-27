@@ -12,6 +12,7 @@ var authRouter = require('./routes/auth');
 var gameRouter = require('./routes/game');
 var catalogRouter = require('./routes/catalog');
 var missionsRouter = require('./routes/missions');
+var adminSettingsRouter = require('./routes/adminSettings');
 
 var app = express();
 
@@ -28,5 +29,6 @@ app.use('/api/auth', authRouter);
 app.use('/api/game', gameRouter);
 app.use('/api/catalog', catalogRouter);
 app.use('/api/missions', missionsRouter);
+app.use('/api/admin/settings', adminSettingsRouter);
 
 module.exports = app;

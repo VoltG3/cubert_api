@@ -32,7 +32,27 @@ RoomRegistry.prototype.join = function(roomId, player) {
   if (room.members.size >= room.maxPlayers) return { error: 'Room is full (maximum 8 players).' };
   var previousRoomId = current ? current.roomId : null;
   if (current) this.leave(socketId);
-  var member = { id: player.id, socketId: socketId, username: player.username, playerColor: player.playerColor || '#00FFFF', x: 150, y: 10, face: 1, scene: 'lobby', joinedAt: player.joinedAt || new Date().toISOString() };
+  var member = {
+    id: player.id,
+    socketId: socketId,
+    username: player.username,
+    displayName: player.displayName || player.username,
+    playerColor: player.playerColor || '#00FFFF',
+    equippedHatId: player.equippedHatId || 'none',
+    equippedWeaponId: player.equippedWeaponId || 'fist',
+    hp: null,
+    maxHp: null,
+    arenaAlive: null,
+    respawnAt: null,
+    spawnProtectionUntil: null,
+    arenaLifeId: null,
+    cosmeticEffects: [],
+    x: Number.isFinite(player.x) ? player.x : 150,
+    y: Number.isFinite(player.y) ? player.y : 10,
+    face: 1,
+    scene: 'lobby',
+    joinedAt: player.joinedAt || new Date().toISOString()
+  };
   room.members.set(socketId, member);
   this.socketMemberships.set(socketId, roomId);
   this.userMemberships.set(userId, { socketId: socketId, roomId: roomId });
@@ -64,11 +84,82 @@ RoomRegistry.prototype.update = function(socketId, update) {
   return { roomId: roomId, sceneChanged: sceneChanged };
 };
 
+RoomRegistry.prototype.updateAppearance = function(socketId, appearance) {
+  var roomId = this.socketMemberships.get(String(socketId));
+  var room = roomId && this.rooms.get(roomId);
+  var player = room && room.members.get(String(socketId));
+  if (!player || !appearance) return null;
+  player.playerColor = appearance.playerColor;
+  player.equippedHatId = appearance.equippedHatId;
+  player.equippedWeaponId = appearance.equippedWeaponId;
+  return { roomId: roomId };
+};
+
+RoomRegistry.prototype.updateArena = function(socketId, state) {
+  var roomId = this.socketMemberships.get(String(socketId));
+  var room = roomId && this.rooms.get(roomId);
+  var player = room && room.members.get(String(socketId));
+  if (!player) return null;
+  if (!state) {
+    player.hp = null;
+    player.maxHp = null;
+    player.arenaAlive = null;
+    player.respawnAt = null;
+    player.spawnProtectionUntil = null;
+    player.arenaLifeId = null;
+    player.cosmeticEffects = [];
+    return { roomId: roomId };
+  }
+  player.hp = state.hp;
+  player.maxHp = state.maxHp;
+  player.arenaAlive = Boolean(state.alive);
+  player.respawnAt = state.respawnAt;
+  player.spawnProtectionUntil = state.spawnProtectionUntil;
+  player.arenaLifeId = state.lifeId;
+  player.cosmeticEffects = Array.isArray(state.cosmeticEffects) ? state.cosmeticEffects.map(function(effect) {
+    return { eventId: effect.eventId, effectKey: effect.effectKey, startedAt: effect.startedAt, expiresAt: effect.expiresAt };
+  }) : [];
+  return { roomId: roomId };
+};
+
 RoomRegistry.prototype.players = function(roomId) {
   var room = this.rooms.get(roomId);
   return room ? Array.from(room.members.values()).map(function(player) {
-    return { id: player.id, username: player.username, playerColor: player.playerColor, x: player.x, y: player.y, face: player.face, scene: player.scene };
+    var snapshot = {
+      id: player.id,
+      username: player.username,
+      displayName: player.displayName,
+      playerColor: player.playerColor,
+      equippedHatId: player.equippedHatId,
+      equippedWeaponId: player.equippedWeaponId,
+      x: player.x,
+      y: player.y,
+      face: player.face,
+      scene: player.scene
+    };
+    if (player.scene === 'arena') {
+      snapshot.hp = player.hp;
+      snapshot.maxHp = player.maxHp;
+      snapshot.arenaAlive = player.arenaAlive;
+      snapshot.respawnAt = player.respawnAt;
+      snapshot.spawnProtectionUntil = player.spawnProtectionUntil;
+      snapshot.arenaLifeId = player.arenaLifeId;
+      snapshot.cosmeticEffects = player.cosmeticEffects.filter(function(effect) { return effect.expiresAt > Date.now(); });
+    }
+    return snapshot;
   }) : [];
+};
+
+RoomRegistry.prototype.socketsInScene = function(roomId, scene) {
+  var room = this.rooms.get(roomId);
+  return room ? Array.from(room.members.values()).filter(function(player) { return player.scene === scene; }).map(function(player) {
+    return player.socketId;
+  }) : [];
+};
+
+RoomRegistry.prototype.sceneForSocket = function(socketId) {
+  var player = this.memberForSocket(socketId);
+  return player ? player.scene : null;
 };
 
 RoomRegistry.prototype.memberForSocket = function(socketId) {
@@ -101,7 +192,15 @@ RoomRegistry.prototype.directory = function(worldManager, now) {
     rooms: PUBLIC_ROOMS.map(definition => {
       var room = this.rooms.get(definition.id);
       var players = Array.from(room.members.values()).map(function(player) {
-        return { id: player.id, username: player.username, playerColor: player.playerColor, scene: player.scene };
+        return {
+          id: player.id,
+          username: player.username,
+          displayName: player.displayName,
+          playerColor: player.playerColor,
+          equippedHatId: player.equippedHatId,
+          equippedWeaponId: player.equippedWeaponId,
+          scene: player.scene
+        };
       });
       var sceneCounts = { lobby: 0, arena: 0, run: 0 };
       players.forEach(player => { sceneCounts[player.scene] += 1; });

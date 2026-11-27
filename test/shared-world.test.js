@@ -3,6 +3,7 @@ var assert = require('node:assert/strict');
 var { RoomRegistry, PUBLIC_ROOMS } = require('../game/roomRegistry');
 var { WorldManager, GRACE_PERIOD_MS } = require('../game/worldManager');
 var { generateChunk } = require('../game/chunkGenerator');
+var createWorldConfiguration = require('./worldConfig.fixture').createWorldConfiguration;
 
 function createClock(start) {
   var now = start || 1000;
@@ -55,7 +56,15 @@ test('public directory shows safe player presence, scene totals, and no private 
   assert.equal(JSON.stringify(directory).includes(privateRoom), false);
   var lobby = directory.rooms[0];
   assert.deepEqual(lobby.sceneCounts, { lobby: 0, arena: 1, run: 1 });
-  assert.deepEqual(lobby.players[0], { id: 7, username: 'Player 7', playerColor: '#123ABC', scene: 'arena' });
+  assert.deepEqual(lobby.players[0], {
+    id: 7,
+    username: 'Player 7',
+    displayName: 'Player 7',
+    playerColor: '#123ABC',
+    equippedHatId: 'none',
+    equippedWeaponId: 'fist',
+    scene: 'arena'
+  });
   assert.equal(Object.prototype.hasOwnProperty.call(lobby.players[0], 'x'), false);
 });
 
@@ -63,8 +72,9 @@ test('world reset grace period cancels on rejoin and expires into a fresh public
   var clock = createClock();
   var registry = new RoomRegistry();
   var worldManager = new WorldManager({ roomRegistry: registry, now: clock.now, setTimeoutFn: clock.setTimeout, clearTimeoutFn: clock.clearTimeout, seedFactory: (() => { var seed = 0; return () => 'seed-' + (++seed); })() });
+  var config = createWorldConfiguration();
   registry.join('lobby-1', player(1, 'socket-1'));
-  var original = worldManager.join('lobby-1', 'public');
+  var original = worldManager.join('lobby-1', 'public', config);
   registry.leave('socket-1');
   worldManager.leave('lobby-1', registry.roomCount('lobby-1'));
   assert.equal(worldManager.get('lobby-1').status, 'reset_pending');
@@ -72,7 +82,7 @@ test('world reset grace period cancels on rejoin and expires into a fresh public
 
   clock.advance(30000);
   registry.join('lobby-1', player(1, 'socket-2'));
-  var resumed = worldManager.join('lobby-1', 'public');
+  var resumed = worldManager.join('lobby-1', 'public', config);
   assert.equal(resumed.id, original.id);
   assert.equal(resumed.seed, original.seed);
   assert.equal(resumed.status, 'active');
@@ -85,7 +95,7 @@ test('world reset grace period cancels on rejoin and expires into a fresh public
   assert.equal(worldManager.get('lobby-1'), null);
   assert.ok(registry.rooms.has('lobby-1'));
   registry.join('lobby-1', player(2, 'socket-3'));
-  var fresh = worldManager.join('lobby-1', 'public');
+  var fresh = worldManager.join('lobby-1', 'public', config);
   assert.notEqual(fresh.id, original.id);
   assert.equal(fresh.seed, 'seed-2');
   worldManager.shutdown();
@@ -96,8 +106,9 @@ test('private room definitions are removed after the empty world expires', funct
   var registry = new RoomRegistry({ idFactory: () => 'private-token-123456789012' });
   var roomId = registry.createPrivate(1);
   var manager = new WorldManager({ roomRegistry: registry, now: clock.now, setTimeoutFn: clock.setTimeout, clearTimeoutFn: clock.clearTimeout });
+  var config = createWorldConfiguration();
   registry.join(roomId, player(1, 'private-socket'));
-  manager.join(roomId, 'private');
+  manager.join(roomId, 'private', config);
   registry.leave('private-socket');
   manager.leave(roomId, 0);
   clock.advance(GRACE_PERIOD_MS);
@@ -108,16 +119,15 @@ test('private room definitions are removed after the empty world expires', funct
 test('chunk geometry and object IDs are deterministic, world-scoped, and bounded', function() {
   var registry = new RoomRegistry();
   var manager = new WorldManager({ roomRegistry: registry, seedFactory: () => 'stable-seed' });
-  var world = manager.join('lobby-1', 'public');
+  var world = manager.join('lobby-1', 'public', createWorldConfiguration());
   var first = generateChunk(world, 4);
   var repeat = generateChunk(world, 4);
   assert.deepEqual(repeat, first);
   assert.equal(first.startX, 4096);
   assert.equal(first.width, 1024);
-  assert.equal(first.objects.length >= 3, true);
   assert.equal(new Set(first.objects.map(object => object.id)).size, first.objects.length);
 
-  var separateWorld = Object.assign({}, world, { id: 'other-world', seed: 'other-seed' });
+  var separateWorld = Object.assign({}, world, { id: 'other-world', seed: 'other-seed', patternIndex: undefined });
   var independent = generateChunk(separateWorld, 4);
   assert.notDeepEqual(independent.objects, first.objects);
   assert.throws(() => generateChunk(world, -1), RangeError);
@@ -128,18 +138,21 @@ test('chunk geometry and object IDs are deterministic, world-scoped, and bounded
 test('reserves shared orb pickups once, validates proximity, and filters collected orbs from chunks', function() {
   var registry = new RoomRegistry();
   var manager = new WorldManager({ roomRegistry: registry, seedFactory: () => 'shared-orb-seed' });
-  var world = manager.join('lobby-1', 'public');
-  world.config = Object.assign({}, world.config, { orbChance: 1 });
-  var chunk = generateChunk(world, 0);
-  var orb = chunk.objects.find(object => object.type === 'orb');
+  var world = manager.join('lobby-1', 'public', createWorldConfiguration());
+  var chunk;
+  var orb;
+  for (var index = 0; index < 50 && !orb; index += 1) {
+    chunk = generateChunk(world, index);
+    orb = chunk.objects.find(object => object.type === 'orb');
+  }
   assert.ok(orb, 'seeded chunk should include a server-generated orb');
 
-  var distant = manager.reserveOrb('lobby-1', world.id, orb.id, { id: 1, x: orb.x + 100, y: orb.heightAboveGround, scene: 'run' });
+  var distant = manager.reserveOrb('lobby-1', world.id, orb.id, { id: 1, x: orb.centerX + 100, y: orb.heightAboveGround, scene: 'run' });
   assert.match(distant.error, /not available/);
-  var notRunning = manager.reserveOrb('lobby-1', world.id, orb.id, { id: 1, x: orb.x, y: orb.heightAboveGround, scene: 'lobby' });
+  var notRunning = manager.reserveOrb('lobby-1', world.id, orb.id, { id: 1, x: orb.centerX, y: orb.heightAboveGround, scene: 'lobby' });
   assert.match(notRunning.error, /not available/);
 
-  var player = { id: 1, x: orb.x, y: orb.heightAboveGround, scene: 'run' };
+  var player = { id: 1, x: orb.centerX, y: orb.heightAboveGround, scene: 'run' };
   var reservation = manager.reserveOrb('lobby-1', world.id, orb.id, player);
   assert.equal(reservation.orb.id, orb.id);
   assert.equal(manager.reserveOrb('lobby-1', world.id, orb.id, player).pending, true);
@@ -150,6 +163,9 @@ test('reserves shared orb pickups once, validates proximity, and filters collect
     userId: '1',
     result: { balance: 1 }
   });
-  assert.equal(manager.reserveOrb('lobby-1', world.id, orb.id, { ...player, id: 2 }).error, 'Orb is not available.');
+  assert.deepEqual(manager.reserveOrb('lobby-1', world.id, orb.id, { ...player, id: 2 }), {
+    alreadyCollected: true,
+    userId: '1'
+  });
   manager.shutdown();
 });
