@@ -1,7 +1,10 @@
 var express = require('express');
 var pool = require('../db');
 var authRouter = require('./auth');
+var playerGameRestrictionService = require('../services/playerGameRestrictionService');
+var { createHealingItemService } = require('../services/healingItemService');
 var router = express.Router();
+var healingItems = createHealingItemService(pool);
 
 function jsonValue(value) {
   if (value === undefined) return null;
@@ -27,19 +30,24 @@ async function ensureProgress(userId) {
 async function getTrustedProgress(userId) {
   var progress = await ensureProgress(userId);
   await pool.execute('INSERT IGNORE INTO player_wallets (user_id, balance) VALUES (?, 0)', [userId]);
+  await pool.execute('INSERT IGNORE INTO player_owned_items (user_id, item_type, item_key) VALUES (?, \'accessory\', \'duck_beak\')', [userId]);
   var walletRows = (await pool.execute('SELECT balance FROM player_wallets WHERE user_id = ?', [userId]))[0];
   var ownedRows = (await pool.execute('SELECT item_type AS itemType, item_key AS itemKey FROM player_owned_items WHERE user_id = ? ORDER BY item_type, item_key', [userId]))[0];
+  var healingInventory = await healingItems.getInventory(userId);
   var weapons = new Set(ownedRows.filter(function(item) { return item.itemType === 'weapon'; }).map(function(item) { return item.itemKey; }));
   var hats = new Set(ownedRows.filter(function(item) { return item.itemType === 'hat'; }).map(function(item) { return item.itemKey; }));
+  var accessories = new Set(ownedRows.filter(function(item) { return item.itemType === 'accessory'; }).map(function(item) { return item.itemKey; }));
   var stored = progress.player_equpement && typeof progress.player_equpement === 'object' ? progress.player_equpement : {};
   var equipment = {
     weapon: stored.weapon === 'fist' || weapons.has(stored.weapon) ? stored.weapon : 'fist',
-    hat: stored.hat === 'none' || hats.has(stored.hat) ? stored.hat : 'none'
+    hat: stored.hat === 'none' || hats.has(stored.hat) ? stored.hat : 'none',
+    accessory: stored.accessory === 'none' || accessories.has(stored.accessory) ? stored.accessory : 'duck_beak'
   };
   return Object.assign({}, progress, {
     coins: Number(walletRows[0] ? walletRows[0].balance : 0),
     player_inventory: ownedRows.map(function(item) { return item.itemKey; }),
-    player_equpement: equipment
+    player_equpement: equipment,
+    healing_inventory: healingInventory
   });
 }
 
@@ -48,6 +56,10 @@ router.use(async function(req, res, next) {
     var session = await authRouter.validateSessionToken(req.cookies.cubert_session);
     if (!session) return res.status(401).json({ error: 'Sign-in required.' });
     req.user = session;
+    if (req.method !== 'GET') {
+      var restriction = await playerGameRestrictionService.getActiveRestriction(session.id);
+      if (restriction) return res.status(403).json({ error: { code: 'GAME_RESTRICTED', message: 'Game access is temporarily restricted.', restriction: restriction } });
+    }
     next();
   } catch (error) {
     console.error('Game session error:', error.message);
@@ -111,10 +123,43 @@ router.put('/profile', async function(req, res) {
   }
 });
 
+router.get('/items', async function(req, res) {
+  try {
+    res.set('Cache-Control', 'no-store').json({ inventory: await healingItems.getInventory(req.user.id) });
+  } catch (error) {
+    console.error('Healing inventory load error:', error.message);
+    res.status(500).json({ error: 'Failed to load healing inventory.' });
+  }
+});
+
+router.post('/items/purchase', async function(req, res) {
+  var body = req.body || {};
+  try {
+    var result = await healingItems.purchase(req.user.id, body.itemKey, body.quantity, body.requestId);
+    res.set('Cache-Control', 'no-store').json(result);
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error('Healing item purchase error:', error.message);
+    res.status(500).json({ error: 'Failed to purchase healing item.' });
+  }
+});
+
+router.post('/items/consume', async function(req, res) {
+  var body = req.body || {};
+  try {
+    var result = await healingItems.consume(req.user.id, body.itemKey, body.requestId);
+    res.set('Cache-Control', 'no-store').json(result);
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error('Healing item use error:', error.message);
+    res.status(500).json({ error: 'Failed to use healing item.' });
+  }
+});
+
 router.post('/purchase', async function(req, res) {
   var body = req.body || {};
-  var table = body.itemType === 'weapon' ? 'weapons' : body.itemType === 'hat' ? 'hats' : null;
-  var keyColumn = body.itemType === 'weapon' ? 'weapon_key' : body.itemType === 'hat' ? 'hat_key' : null;
+  var table = body.itemType === 'weapon' ? 'weapons' : body.itemType === 'hat' ? 'hats' : body.itemType === 'accessory' ? 'accessories' : null;
+  var keyColumn = body.itemType === 'weapon' ? 'weapon_key' : body.itemType === 'hat' ? 'hat_key' : body.itemType === 'accessory' ? 'accessory_key' : null;
   if (!table || typeof body.itemKey !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(body.itemKey)) {
     return res.status(400).json({ error: 'Purchase item is invalid.' });
   }
@@ -126,6 +171,7 @@ router.post('/purchase', async function(req, res) {
       'INSERT IGNORE INTO player_progress (user_id, coins, player_inventory, player_equpement, player_missions, multiplayer_sessions) VALUES (?, 0, JSON_ARRAY(), JSON_OBJECT(), JSON_OBJECT(), JSON_ARRAY())',
       [req.user.id]
     );
+    await connection.execute('INSERT IGNORE INTO player_owned_items (user_id, item_type, item_key) VALUES (?, \'accessory\', \'duck_beak\')', [req.user.id]);
     await connection.execute('INSERT IGNORE INTO player_wallets (user_id, balance) VALUES (?, 0)', [req.user.id]);
     var progressRows = (await connection.execute('SELECT balance FROM player_wallets WHERE user_id = ? FOR UPDATE', [req.user.id]))[0];
     var itemRows = (await connection.execute('SELECT price FROM ' + table + ' WHERE ' + keyColumn + ' = ? AND is_active = 1 FOR UPDATE', [body.itemKey]))[0];
@@ -155,6 +201,8 @@ router.post('/purchase', async function(req, res) {
     }
     await connection.execute('INSERT INTO player_owned_items (user_id, item_type, item_key) VALUES (?, ?, ?)', [req.user.id, body.itemType, body.itemKey]);
     await connection.execute('UPDATE player_wallets SET balance = balance - ? WHERE user_id = ?', [price, req.user.id]);
+    await connection.execute('INSERT IGNORE INTO player_statistics (user_id) VALUES (?)', [req.user.id]);
+    await connection.execute('UPDATE player_statistics SET coins_spent = coins_spent + ? WHERE user_id = ?', [price, req.user.id]);
     var ownedItems = (await connection.execute('SELECT item_key FROM player_owned_items WHERE user_id = ? ORDER BY item_type, item_key', [req.user.id]))[0];
     await connection.commit();
     res.set('Cache-Control', 'no-store').json({ balance: balance - price, inventory: ownedItems.map(function(item) { return item.item_key; }), alreadyOwned: false });
@@ -183,7 +231,7 @@ router.put('/progress', async function(req, res) {
     return res.status(400).json({ error: 'Wallet, inventory, and mission progress are server-managed.' });
   }
   var equipment = jsonValue(body.player_equpement);
-  if (!equipment || Array.isArray(equipment) || typeof equipment !== 'object' || Object.keys(equipment).some(function(key) { return !['weapon', 'hat'].includes(key); }) || Object.values(equipment).some(function(value) { return typeof value !== 'string' || value.length > 64; })) {
+  if (!equipment || Array.isArray(equipment) || typeof equipment !== 'object' || Object.keys(equipment).some(function(key) { return !['weapon', 'hat', 'accessory'].includes(key); }) || Object.values(equipment).some(function(value) { return typeof value !== 'string' || value.length > 64; })) {
     return res.status(400).json({ error: 'Progress data is invalid.' });
   }
   var connection;
@@ -194,6 +242,7 @@ router.put('/progress', async function(req, res) {
       'INSERT IGNORE INTO player_progress (user_id, coins, player_inventory, player_equpement, player_missions, multiplayer_sessions) VALUES (?, 0, JSON_ARRAY(), JSON_OBJECT(), JSON_OBJECT(), JSON_ARRAY())',
       [req.user.id]
     );
+    await connection.execute('INSERT IGNORE INTO player_owned_items (user_id, item_type, item_key) VALUES (?, \'accessory\', \'duck_beak\')', [req.user.id]);
     var rows = (await connection.execute('SELECT player_equpement AS equipment FROM player_progress WHERE user_id = ? FOR UPDATE', [req.user.id]))[0];
     var currentEquipment = rows[0].equipment && typeof rows[0].equipment === 'object' ? rows[0].equipment : {};
     var nextEquipment = Object.assign({}, currentEquipment, equipment);
@@ -209,7 +258,13 @@ router.put('/progress', async function(req, res) {
       var hatExists = (await connection.execute('SELECT id FROM hats WHERE hat_key = ?', [nextEquipment.hat]))[0];
       hatIsValid = hatOwned.length > 0 && hatExists.length > 0;
     }
-    if (!weaponIsValid || !hatIsValid) {
+    var accessoryIsValid = nextEquipment.accessory === undefined || nextEquipment.accessory === 'none';
+    if (!accessoryIsValid) {
+      var accessoryOwned = (await connection.execute('SELECT item_key FROM player_owned_items WHERE user_id = ? AND item_type = \'accessory\' AND item_key = ?', [req.user.id, nextEquipment.accessory]))[0];
+      var accessoryExists = (await connection.execute('SELECT id FROM accessories WHERE accessory_key = ? AND is_active = 1', [nextEquipment.accessory]))[0];
+      accessoryIsValid = accessoryOwned.length > 0 && accessoryExists.length > 0;
+    }
+    if (!weaponIsValid || !hatIsValid || !accessoryIsValid) {
       await connection.rollback();
       return res.status(403).json({ error: 'Equipment must be owned by this player.' });
     }

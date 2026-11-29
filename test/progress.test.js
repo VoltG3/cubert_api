@@ -47,8 +47,8 @@ test('progress is authenticated, persisted and isolated per user', async functio
     assert.equal(first.status, 200);
     var initial = await first.json();
     assert.equal(initial.coins, 0);
-    assert.deepEqual(initial.player_inventory, []);
-    assert.deepEqual(initial.player_equpement, { weapon: 'fist', hat: 'none' });
+    assert.deepEqual(initial.player_inventory, ['duck_beak']);
+    assert.deepEqual(initial.player_equpement, { weapon: 'fist', hat: 'none', accessory: 'duck_beak' });
     assert.deepEqual(initial.player_missions, {});
     assert.deepEqual(initial.multiplayer_sessions, []);
 
@@ -60,14 +60,14 @@ test('progress is authenticated, persisted and isolated per user', async functio
     assert.equal(saved.status, 200);
     var savedProgress = await saved.json();
     assert.equal(savedProgress.coins, 0);
-    assert.deepEqual(savedProgress.player_inventory, []);
-    assert.deepEqual(savedProgress.player_equpement, { weapon: 'fist', hat: 'none' });
+    assert.deepEqual(savedProgress.player_inventory, ['duck_beak']);
+    assert.deepEqual(savedProgress.player_equpement, { weapon: 'fist', hat: 'none', accessory: 'duck_beak' });
     assert.deepEqual(savedProgress.player_missions, {});
 
     var second = await fetch(base + '/api/game/progress', { headers: { cookie: secondCookie } });
     var secondProgress = await second.json();
     assert.equal(secondProgress.coins, 0);
-    assert.deepEqual(secondProgress.player_inventory, []);
+    assert.deepEqual(secondProgress.player_inventory, ['duck_beak']);
     var invalidCoins = await fetch(base + '/api/game/progress', {
       method: 'PUT',
       headers: { cookie: firstCookie, 'content-type': 'application/json' },
@@ -87,6 +87,19 @@ test('progress is authenticated, persisted and isolated per user', async functio
       body: JSON.stringify({ player_equpement: { weapon: 'ray' } })
     });
     assert.equal(forgedEquipment.status, 403);
+    var forgedAccessory = await fetch(base + '/api/game/progress', {
+      method: 'PUT',
+      headers: { cookie: firstCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ player_equpement: { accessory: 'not-owned' } })
+    });
+    assert.equal(forgedAccessory.status, 403);
+    var removedAccessory = await fetch(base + '/api/game/progress', {
+      method: 'PUT',
+      headers: { cookie: firstCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ player_equpement: { accessory: 'none' } })
+    });
+    assert.equal(removedAccessory.status, 200);
+    assert.equal((await removedAccessory.json()).player_equpement.accessory, 'none');
     assert.equal((await fetch(base + '/api/game/progress', {
       method: 'PUT',
       headers: { cookie: firstCookie, 'content-type': 'application/json' },

@@ -56,6 +56,8 @@ function placement(id, levelKey, objectKey, x, y, options) {
 function createRawWorldConfiguration() {
   var definitions = [
     definition('station_hat_shop', 'station', 'station', 90, 90, {}, { interaction: 'hats' }),
+    definition('station_accessory_shop', 'station', 'station', 90, 90, {}, { interaction: 'accessories' }),
+    definition('station_items_shop', 'station', 'station', 90, 90, {}, { interaction: 'items' }),
     definition('station_arena', 'station', 'station', 90, 90, {}, { scene: 'arena' }),
     definition('station_bubble_run', 'station', 'station', 90, 90, {}, { scene: 'run' }),
     definition('spawn_point', 'marker', 'marker', 0, 0),
@@ -64,8 +66,17 @@ function createRawWorldConfiguration() {
     definition('hazard_spike_tall_orange', 'hazard', 'triangle', 24, 44, { hazard: 1 }, { damage: 30 }),
     definition('orb_cyan', 'collectible', 'orb', 16, 16, { collectible: 1 }, { coinReward: 1 })
   ];
+  [
+    ['apple', 'apple'],
+    ['chicken_leg', 'chicken-leg'],
+    ['medkit', 'medkit']
+  ].forEach(function(entry) {
+    var healingPickup = definition('healing_pickup_' + entry[0], 'collectible', 'orb', 22, 22, { collectible: 1 }, { healingItemKey: entry[0] });
+    healingPickup.iconKey = entry[1];
+    definitions.push(healingPickup);
+  });
   var patterns = [
-    { id: '101', levelKey: 'run', patternKey: 'default-generation', name: 'Default', weight: 150, isActive: 1, width: 300, patternType: 'procedural', version: 1, patternJson: { hazardKeys: ['hazard_spike_small_red', 'hazard_spike_tall_orange'], hazardWeights: [2, 1], xMin: 80, xMax: 120, y: 0, orbChance: 1, orbX: 230, orbCenterYMin: 60, orbCenterYMax: 169 } },
+    { id: '101', levelKey: 'run', patternKey: 'default-generation', name: 'Default', weight: 150, isActive: 1, width: 300, patternType: 'procedural', version: 1, patternJson: { hazardKeys: ['hazard_spike_small_red', 'hazard_spike_tall_orange'], hazardWeights: [2, 1], xMin: 80, xMax: 120, y: 0, orbChance: 1, orbX: 230, orbCenterYMin: 60, orbCenterYMax: 169, healingItemChance: 0.3 } },
     { id: '102', levelKey: 'run', patternKey: 'stair-challenge', name: 'Stair', weight: 15, isActive: 1, width: 400, patternType: 'fixed', version: 1, patternJson: {} },
     { id: '103', levelKey: 'run', patternKey: 'floating-platforms', name: 'Floating', weight: 12, isActive: 1, width: 600, patternType: 'fixed', version: 1, patternJson: {} },
     { id: '104', levelKey: 'run', patternKey: 'orb-bonus', name: 'Orbs', weight: 5, isActive: 1, width: 300, patternType: 'fixed', version: 1, patternJson: {} },
@@ -75,8 +86,15 @@ function createRawWorldConfiguration() {
   return {
     levels: [level('lobby', 2300), level('arena', 1700), level('run', null)],
     definitions: definitions,
+    healingItems: [
+      { itemKey: 'apple', name: 'Apple', price: 5, healAmount: 5, sortOrder: 1, iconKey: 'apple', isActive: 1, generationEnabled: 1, generationWeight: 70 },
+      { itemKey: 'chicken_leg', name: 'Chicken Leg', price: 10, healAmount: 15, sortOrder: 2, iconKey: 'chicken-leg', isActive: 1, generationEnabled: 1, generationWeight: 25 },
+      { itemKey: 'medkit', name: 'Medkit', price: 50, healAmount: 50, sortOrder: 3, iconKey: 'medkit', isActive: 1, generationEnabled: 1, generationWeight: 5 }
+    ],
     placements: [
       placement(1, 'lobby', 'station_hat_shop', 300, 0, { sortOrder: 1 }),
+      placement(17, 'lobby', 'station_accessory_shop', 455, 0, { sortOrder: 2 }),
+      placement(18, 'lobby', 'station_items_shop', 605, 0, { sortOrder: 100 }),
       placement(2, 'lobby', 'station_arena', 1705, 0, { sortOrder: 2 }),
       placement(3, 'lobby', 'station_bubble_run', 2055, 0, { sortOrder: 3 }),
       placement(4, 'lobby', 'spawn_point', 100, 0, { spawnKey: 'start', sortOrder: 10 }),

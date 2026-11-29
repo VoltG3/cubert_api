@@ -16,6 +16,14 @@ test('catalog endpoints return active weapon and hat data', async function() {
         soundName: 'Melee swing', soundType: 'synth', assetPath: null, synthKey: 'swing', volume: '1.000'
       }]];
       if (sql.includes('FROM hats')) return [[{ hatKey: 'cap', name: 'Red Cap', price: 40, renderKey: 'cap' }]];
+      if (sql.includes('FROM accessories')) return [[{ accessoryKey: 'duck_beak', name: 'Duck Beak', price: 0, renderKey: 'duck_beak' }]];
+      if (sql.includes('FROM healing_items')) return [[{ itemKey: 'apple', name: 'Apple', price: '5', healAmount: 5, sortOrder: 1, iconKey: 'apple', generationEnabled: 1, generationWeight: '70.000' }]];
+      if (sql.includes('FROM arena_bot_profiles')) return [[{
+        profileKey: 'explorer', name: 'Explorer', enabled: 1, spawnWeight: '2.00', movementSpeed: '90.00', jumpProbability: '0.6200',
+        doubleJumpEnabled: 1, platformUsage: '0.9000', wanderProbability: '0.4000', idleDurationMs: 650,
+        directionChangeIntervalMs: 1500, separationEnabled: 1, respawnDelayMs: 3000, spawnProtectionMs: 3000, behaviorKey: 'explorer'
+      }]];
+      if (sql.includes('FROM arena_bot_settings')) return [[{ maxBotCount: 8 }]];
       if (sql.includes('FROM object_categories')) return [[{ id: 1, categoryKey: 'hazard', name: 'Hazard', description: 'Damages players.' }]];
       if (sql.includes('FROM game_object_definitions')) return [[{ objectKey: 'hazard_spike_small_red', categoryKey: 'hazard', name: 'Small red spike', renderType: 'triangle', iconKey: null, color: '#f05', width: 24, height: 18, isSolid: 0, isCollectible: 0, isHazard: 1, isActive: 1, propertiesJson: { damage: 25 } }]];
       if (sql.includes('FROM game_levels')) return [[{ id: 1, levelKey: 'lobby', name: 'Lobby', generationType: 'static', worldWidth: 2300, version: 2, isActive: 1, settingsJson: {}, musicSequenceId: 2, musicSequenceKey: 'background_lobby', musicSequenceName: 'Lobby', musicIntervalMs: 300, musicSequenceJson: { notes: [110, 165] } }]];
@@ -44,6 +52,19 @@ test('catalog endpoints return active weapon and hat data', async function() {
     var hats = await fetch(base + '/api/catalog/hats');
     assert.equal(hats.status, 200);
     assert.deepEqual(await hats.json(), { data: [{ hatKey: 'cap', name: 'Red Cap', price: 40, renderKey: 'cap' }] });
+    var accessories = await fetch(base + '/api/catalog/accessories');
+    assert.equal(accessories.status, 200);
+    assert.deepEqual(await accessories.json(), { data: [{ accessoryKey: 'duck_beak', name: 'Duck Beak', price: 0, renderKey: 'duck_beak' }] });
+    var healingItems = await fetch(base + '/api/catalog/healing-items');
+    assert.equal(healingItems.status, 200);
+    assert.deepEqual(await healingItems.json(), { data: [{ itemKey: 'apple', name: 'Apple', price: 5, healAmount: 5, sortOrder: 1, iconKey: 'apple', generationEnabled: true, generationWeight: 70 }] });
+    var arenaBots = await fetch(base + '/api/catalog/arena-bots');
+    assert.equal(arenaBots.status, 200);
+    assert.deepEqual(await arenaBots.json(), { profiles: [{
+      profileKey: 'explorer', name: 'Explorer', enabled: true, spawnWeight: 2, movementSpeed: 90, jumpProbability: 0.62,
+      doubleJumpEnabled: true, platformUsage: 0.9, wanderProbability: 0.4, idleDurationMs: 650,
+      directionChangeIntervalMs: 1500, separationEnabled: true, respawnDelayMs: 3000, spawnProtectionMs: 3000, behaviorKey: 'explorer'
+    }], maxBotCount: 8 });
     var sounds = await fetch(base + '/api/catalog/sounds');
     assert.equal(sounds.status, 200);
     assert.deepEqual(await sounds.json(), {

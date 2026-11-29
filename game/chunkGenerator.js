@@ -100,6 +100,16 @@ function runtimeObject(world, pattern, ordinal, placement, definition, patternSt
     });
   }
   if (definition.categoryKey === 'collectible') {
+    if (typeof properties.healingItemKey === 'string') {
+      return Object.assign(common, {
+        type: 'healing_item',
+        itemKey: properties.healingItemKey,
+        iconKey: definition.iconKey,
+        centerX: x + width / 2,
+        centerY: y + height / 2,
+        heightAboveGround: y + height / 2
+      });
+    }
     return Object.assign(common, {
       type: 'orb',
       centerX: x + width / 2,
@@ -164,6 +174,59 @@ function proceduralPatternObjects(world, pattern, ordinal, patternStartX) {
       height: orbDefinition.height,
       properties: orbDefinition.properties
     }, orbDefinition, patternStartX, 'orb'));
+  }
+  var healingItems = (Array.isArray(world.config.healingItems) ? world.config.healingItems : [])
+    .filter(function(item) { return item && item.isActive !== false && item.generationEnabled && Number(item.generationWeight) > 0; })
+    .sort(function(left, right) { return left.itemKey.localeCompare(right.itemKey); });
+  var healingChance = Number(rules.healingItemChance) || 0;
+  if (healingItems.length && healingChance > 0) {
+    var itemRandom = createRandom(world.seed, world.generatorVersion, 'pattern-healing-item', ordinal);
+    if (itemRandom() < healingChance) {
+      var totalGenerationWeight = healingItems.reduce(function(total, item) { return total + Number(item.generationWeight); }, 0);
+      var itemRoll = itemRandom() * totalGenerationWeight;
+      var selectedItem = healingItems[healingItems.length - 1];
+      for (var item of healingItems) {
+        itemRoll -= Number(item.generationWeight);
+        if (itemRoll < 0) { selectedItem = item; break; }
+      }
+      var itemDefinition = world.config.definitions.find(function(definition) {
+        return definition.categoryKey === 'collectible' && definition.properties && definition.properties.healingItemKey === selectedItem.itemKey;
+      });
+      var pickupX = 150 + Math.floor(itemRandom() * 41);
+      if (itemDefinition) {
+        objects.push(runtimeObject(world, pattern, ordinal, {
+          objectKey: itemDefinition.objectKey,
+          x: pickupX,
+          y: 0,
+          width: itemDefinition.width,
+          height: itemDefinition.height,
+          properties: itemDefinition.properties
+        }, itemDefinition, patternStartX, 'healing-' + selectedItem.itemKey));
+      } else {
+        var pickupWidth = 22;
+        var pickupHeight = 22;
+        var worldX = patternStartX + pickupX;
+        objects.push({
+          id: world.id + ':pattern:' + ordinal + ':healing:' + selectedItem.itemKey + ':cycle:0',
+          objectKey: 'healing_pickup_' + selectedItem.itemKey,
+          patternKey: pattern.patternKey,
+          patternOrdinal: ordinal,
+          type: 'healing_item',
+          itemKey: selectedItem.itemKey,
+          iconKey: selectedItem.iconKey,
+          x: worldX,
+          y: 0,
+          width: pickupWidth,
+          height: pickupHeight,
+          color: '#65e889',
+          collision: false,
+          renderType: 'orb',
+          centerX: worldX + pickupWidth / 2,
+          centerY: pickupHeight / 2,
+          heightAboveGround: pickupHeight / 2
+        });
+      }
+    }
   }
   return objects;
 }

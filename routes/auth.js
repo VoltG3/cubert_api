@@ -84,6 +84,15 @@ function registerSessionSocket(token, socket) {
   };
 }
 
+function invalidateUserSessions(userId) {
+  var tokens = [];
+  sessions.forEach(function(session, token) {
+    if (String(session.id) === String(userId)) tokens.push(token);
+  });
+  tokens.forEach(removeSession);
+  return tokens.length;
+}
+
 function verifyPassword(password, hash) {
   if (typeof hash !== 'string' || !/^scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}$/i.test(hash)) return Promise.resolve(false);
   var parts = hash.split('$');
@@ -190,3 +199,4 @@ router.post('/logout', function(req, res) {
 module.exports = router;
 module.exports.validateSessionToken = validateSessionToken;
 module.exports.registerSessionSocket = registerSessionSocket;
+module.exports.invalidateUserSessions = invalidateUserSessions;

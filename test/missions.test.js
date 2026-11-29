@@ -180,7 +180,7 @@ test('mission categories advance once, reconcile run events, and share the prote
     var endedRunEvent = await post('/api/missions/events', {
       eventId: crypto.randomUUID(), type: 'run_distance_m', sessionId: run.sessionId, sequence: 5, distanceMeters: 950
     });
-    assert.equal(endedRunEvent.status, 404);
+    assert.equal(endedRunEvent.status, 410);
 
     var orbEventIds = [];
     var finalOrbResult;
@@ -367,14 +367,50 @@ test('mission categories advance once, reconcile run events, and share the prote
     assert.equal(equipped.status, 200);
     var progress = await (await get('/api/game/progress')).json();
     assert.equal(Number(progress.coins), expectedPurchaseBalance);
-    assert.deepEqual(progress.player_inventory, ['sword']);
-    assert.deepEqual(progress.player_equpement, { weapon: 'sword', hat: 'none' });
+    assert.deepEqual(progress.player_inventory.slice().sort(), ['duck_beak', 'sword']);
+    assert.deepEqual(progress.player_equpement, { weapon: 'sword', hat: 'none', accessory: 'duck_beak' });
 
     var legacyProgress = (await pool.execute('SELECT coins, player_inventory FROM player_progress WHERE user_id = ?', [userId]))[0][0];
     assert.equal(Number(legacyProgress.coins), 1000000);
     assert.deepEqual(legacyProgress.player_inventory, ['death', 'cap']);
     var ownedItems = (await pool.execute('SELECT item_type AS itemType, item_key AS itemKey FROM player_owned_items WHERE user_id = ?', [userId]))[0];
-    assert.deepEqual(ownedItems, [{ itemType: 'weapon', itemKey: 'sword' }]);
+    assert.deepEqual(ownedItems.map(item => `${item.itemType}:${item.itemKey}`).sort(), ['accessory:duck_beak', 'weapon:sword']);
+
+    var fastRunResponse = await post('/api/missions/run-sessions', {});
+    assert.equal(fastRunResponse.status, 201);
+    var fastRun = await fastRunResponse.json();
+    await pool.execute(
+      'UPDATE mission_run_sessions SET started_at = DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 100000 MICROSECOND) WHERE session_id = ?',
+      [fastRun.sessionId]
+    );
+    var elapsedRows = (await pool.execute(
+      'SELECT TIMESTAMPDIFF(MICROSECOND, started_at, UTC_TIMESTAMP(3)) / 1000000 AS elapsedSeconds FROM mission_run_sessions WHERE session_id = ?',
+      [fastRun.sessionId]
+    ))[0];
+    var nearLimitDistance = Math.floor((Number(elapsedRows[0].elapsedSeconds) + 1) * 50 + 2) - 1;
+    var fastRejected = await post('/api/missions/events', {
+      eventId: crypto.randomUUID(), type: 'run_distance_m', sessionId: fastRun.sessionId, sequence: 1,
+      distanceMeters: nearLimitDistance + 100
+    });
+    assert.equal(fastRejected.status, 400);
+    var fastAccepted = await post('/api/missions/events', {
+      eventId: crypto.randomUUID(), type: 'run_distance_m', sessionId: fastRun.sessionId, sequence: 1,
+      distanceMeters: nearLimitDistance
+    });
+    assert.equal(fastAccepted.status, 200);
+    assert.equal((await fastAccepted.json()).sessionDistanceMeters, nearLimitDistance);
+    await pool.execute(
+      'UPDATE mission_run_sessions SET started_at = DATE_SUB(NOW(3), INTERVAL 3 HOUR) WHERE session_id = ?',
+      [fastRun.sessionId]
+    );
+    var expiredRunEvent = await post('/api/missions/events', {
+      eventId: crypto.randomUUID(), type: 'run_distance_m', sessionId: fastRun.sessionId, sequence: 2,
+      distanceMeters: nearLimitDistance + 1
+    });
+    assert.equal(expiredRunEvent.status, 410);
+    var expiredSession = (await pool.execute('SELECT ended_at AS endedAt FROM mission_run_sessions WHERE session_id = ?', [fastRun.sessionId]))[0][0];
+    assert.ok(expiredSession.endedAt);
+
     var history = (await pool.execute('SELECT COUNT(*) AS count FROM mission_reward_history WHERE user_id = ?', [userId]))[0][0];
     assert.equal(Number(history.count), 7);
   } finally {

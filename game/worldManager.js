@@ -40,6 +40,8 @@ WorldManager.prototype.join = function(roomId, visibility, configuration) {
       visibility: visibility || 'public',
       pendingOrbs: new Map(),
       collectedOrbs: new Map(),
+      pendingHealingItems: new Map(),
+      collectedHealingItems: new Map(),
       timer: null
     };
     this.worlds.set(roomId, world);
@@ -91,6 +93,7 @@ WorldManager.prototype.bootstrap = function(roomId) {
     snapshotId: world.snapshotId,
     config: world.config,
     collectedOrbIds: Array.from(world.collectedOrbs.keys()),
+    collectedHealingItemIds: Array.from(world.collectedHealingItems.keys()),
     status: world.status,
     resetAt: world.resetAt === null ? null : new Date(world.resetAt).toISOString(),
     serverTime: new Date(this.now()).toISOString()
@@ -139,11 +142,55 @@ WorldManager.prototype.releaseOrb = function(roomId, worldId, orbId, userId) {
   return true;
 };
 
+WorldManager.prototype.reserveHealingItem = function(roomId, worldId, pickupId, player) {
+  var world = this.worlds.get(roomId);
+  if (!world || world.id !== worldId || typeof pickupId !== 'string' || !player) return { error: 'Healing item is not available.' };
+  var collected = world.collectedHealingItems.get(pickupId);
+  if (collected) return { alreadyCollected: true, userId: collected.userId, itemKey: collected.itemKey };
+  if (player.scene !== 'run' || !Number.isFinite(player.x) || !Number.isFinite(player.y)) return { error: 'Healing item is not available.' };
+  if (world.pendingHealingItems.has(pickupId)) return { pending: true };
+
+  var centerIndex = Math.floor(Math.max(0, player.x) / world.config.chunkWidth);
+  var firstIndex = Math.max(MIN_CHUNK_INDEX, centerIndex - 1);
+  var lastIndex = Math.min(MAX_CHUNK_INDEX, centerIndex + 1);
+  var pickup = null;
+  for (var chunkIndex = firstIndex; chunkIndex <= lastIndex && !pickup; chunkIndex += 1) {
+    pickup = generateChunk(world, chunkIndex).objects.find(function(object) {
+      return object.type === 'healing_item' && object.id === pickupId &&
+        Array.isArray(world.config.healingItems) && world.config.healingItems.some(function(item) {
+          return item.itemKey === object.itemKey && item.isActive && item.generationEnabled;
+        });
+    }) || null;
+  }
+  if (!pickup || Math.hypot(pickup.centerX - player.x, pickup.heightAboveGround - player.y) > 32) return { error: 'Healing item is not available.' };
+  world.pendingHealingItems.set(pickupId, String(player.id));
+  return { world: world, pickup: pickup };
+};
+
+WorldManager.prototype.completeHealingItem = function(roomId, worldId, pickupId, userId, itemKey, result) {
+  var world = this.worlds.get(roomId);
+  if (!world || world.id !== worldId || world.pendingHealingItems.get(pickupId) !== String(userId)) return false;
+  world.pendingHealingItems.delete(pickupId);
+  world.collectedHealingItems.set(pickupId, { userId: String(result && result.collectorId || userId), itemKey: itemKey, result: result });
+  this.onChange(roomId);
+  return true;
+};
+
+WorldManager.prototype.releaseHealingItem = function(roomId, worldId, pickupId, userId) {
+  var world = this.worlds.get(roomId);
+  if (!world || world.id !== worldId || world.pendingHealingItems.get(pickupId) !== String(userId)) return false;
+  world.pendingHealingItems.delete(pickupId);
+  return true;
+};
+
 WorldManager.prototype.filterChunk = function(roomId, chunk) {
   var world = this.worlds.get(roomId);
-  if (!world || !chunk || chunk.worldId !== world.id || !Array.isArray(chunk.objects) || !world.collectedOrbs.size) return chunk;
+  if (!world || !chunk || chunk.worldId !== world.id || !Array.isArray(chunk.objects) || (!world.collectedOrbs.size && !world.collectedHealingItems.size)) return chunk;
   return Object.assign({}, chunk, {
-    objects: chunk.objects.filter(object => object.type !== 'orb' || !world.collectedOrbs.has(object.id))
+    objects: chunk.objects.filter(object =>
+      (object.type !== 'orb' || !world.collectedOrbs.has(object.id)) &&
+      (object.type !== 'healing_item' || !world.collectedHealingItems.has(object.id))
+    )
   });
 };
 

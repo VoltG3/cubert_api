@@ -30,10 +30,10 @@ function player(id, socketId, scene) {
   return { id: id, socketId: socketId, username: 'Player ' + id, playerColor: '#123ABC', scene: scene || 'lobby' };
 }
 
-test('registry exposes exactly five public rooms and atomically caps unique accounts', function() {
+test('registry exposes exactly six public rooms and atomically caps unique accounts', function() {
   var registry = new RoomRegistry({ idFactory: () => 'private-token-123456789012' });
-  assert.deepEqual(PUBLIC_ROOMS.map(room => room.id), ['lobby-1', 'lobby-2', 'lobby-3', 'lobby-4', 'lobby-5']);
-  assert.equal(registry.directory().rooms.length, 5);
+  assert.deepEqual(PUBLIC_ROOMS.map(room => room.id), ['lobby-1', 'lobby-2', 'lobby-3', 'lobby-4', 'lobby-5', 'lobby-6']);
+  assert.equal(registry.directory().rooms.length, 6);
   assert.equal(registry.directory().rooms.every(room => room.playerCount === 0 && room.maxPlayers === 8), true);
 
   var joined = Array.from({ length: 8 }, (_, index) => registry.join('lobby-1', player(index + 1, 'socket-' + index)));
@@ -41,6 +41,16 @@ test('registry exposes exactly five public rooms and atomically caps unique acco
   assert.match(registry.join('lobby-1', player(9, 'socket-9')).error, /Room is full/);
   assert.match(registry.join('lobby-2', player(1, 'another-tab')).error, /already connected/);
   assert.equal(registry.roomCount('lobby-1'), 8);
+});
+
+test('default private room IDs are eight URL-safe characters and generated collisions are retried', function() {
+  var defaultRegistry = new RoomRegistry();
+  var generatedId = defaultRegistry.createPrivate(1);
+  assert.match(generatedId, /^[A-Za-z0-9_-]{8}$/);
+
+  var generated = ['lobby-1', 'a1B2c3D4'];
+  var registry = new RoomRegistry({ idFactory: () => generated.shift() });
+  assert.equal(registry.createPrivate(2), 'a1B2c3D4');
 });
 
 test('public directory shows safe player presence, scene totals, and no private room IDs', function() {
@@ -52,7 +62,7 @@ test('public directory shows safe player presence, scene totals, and no private 
   registry.update('socket-7', { x: 900, y: 120, face: -1, scene: 'arena' });
 
   var directory = registry.directory();
-  assert.equal(directory.rooms.length, 5);
+  assert.equal(directory.rooms.length, 6);
   assert.equal(JSON.stringify(directory).includes(privateRoom), false);
   var lobby = directory.rooms[0];
   assert.deepEqual(lobby.sceneCounts, { lobby: 0, arena: 1, run: 1 });
@@ -63,6 +73,7 @@ test('public directory shows safe player presence, scene totals, and no private 
     playerColor: '#123ABC',
     equippedHatId: 'none',
     equippedWeaponId: 'fist',
+    equippedAccessoryId: 'duck_beak',
     scene: 'arena'
   });
   assert.equal(Object.prototype.hasOwnProperty.call(lobby.players[0], 'x'), false);
@@ -168,4 +179,88 @@ test('reserves shared orb pickups once, validates proximity, and filters collect
     userId: '1'
   });
   manager.shutdown();
+});
+
+test('generates healing pickups from the active item catalog and claims each once within server-held proximity', function() {
+  var registry = new RoomRegistry();
+  var manager = new WorldManager({ roomRegistry: registry, seedFactory: () => 'healing-item-seed' });
+  var world = manager.join('lobby-1', 'public', createWorldConfiguration());
+  var chunk;
+  var pickup;
+  for (var index = 0; index < 120 && !pickup; index += 1) {
+    chunk = generateChunk(world, index);
+    pickup = chunk.objects.find(object => object.type === 'healing_item');
+  }
+  assert.ok(pickup, 'the deterministic catalog seed should generate a healing item');
+  assert.ok(['apple', 'chicken_leg', 'medkit'].includes(pickup.itemKey));
+
+  var distant = manager.reserveHealingItem('lobby-1', world.id, pickup.id, { id: 1, x: pickup.centerX + 100, y: pickup.heightAboveGround, scene: 'run' });
+  assert.match(distant.error, /not available/);
+  var wrongScene = manager.reserveHealingItem('lobby-1', world.id, pickup.id, { id: 1, x: pickup.centerX, y: pickup.heightAboveGround, scene: 'arena' });
+  assert.match(wrongScene.error, /not available/);
+
+  var player = { id: 1, x: pickup.centerX, y: pickup.heightAboveGround, scene: 'run' };
+  var reservation = manager.reserveHealingItem('lobby-1', world.id, pickup.id, player);
+  assert.equal(reservation.pickup.id, pickup.id);
+  assert.equal(manager.reserveHealingItem('lobby-1', world.id, pickup.id, player).pending, true);
+  assert.equal(manager.completeHealingItem('lobby-1', world.id, pickup.id, 1, pickup.itemKey, { collectorId: '1' }), true);
+  assert.equal(manager.filterChunk('lobby-1', chunk).objects.some(object => object.id === pickup.id), false);
+  assert.deepEqual(manager.reserveHealingItem('lobby-1', world.id, pickup.id, player), {
+    alreadyCollected: true,
+    userId: '1',
+    itemKey: pickup.itemKey
+  });
+  assert.ok(manager.bootstrap('lobby-1').collectedHealingItemIds.includes(pickup.id));
+  manager.shutdown();
+});
+
+test('personal single-player worlds use the same generator and preserve their seed during rejoin grace', function() {
+  var clock = createClock();
+  var manager = new WorldManager({ now: clock.now, setTimeoutFn: clock.setTimeout, clearTimeoutFn: clock.clearTimeout, seedFactory: () => 'personal-seed' });
+  var config = createWorldConfiguration();
+  var first = manager.join('solo-run:1', 'solo', config);
+  var initialChunk = generateChunk(first, 0);
+  assert.equal(initialChunk.snapshotId, config.snapshotId);
+  manager.leave('solo-run:1', 0);
+  var resumed = manager.join('solo-run:1', 'solo', first.config);
+  assert.equal(resumed.id, first.id);
+  assert.equal(resumed.seed, first.seed);
+  manager.shutdown();
+});
+
+test('all configured healing item types appear with stable non-healing objects and support future catalog entries', function() {
+  var configuration = createWorldConfiguration();
+  var enabledTypes = new Set();
+  var generatedWorld = { id: 'catalog-world', seed: 'all-healing-item-types', generatorVersion: configuration.generatorVersion, config: configuration };
+  for (var index = 0; index < 1500 && enabledTypes.size < 3; index += 1) {
+    generateChunk(generatedWorld, index).objects.forEach(function(object) {
+      if (object.type === 'healing_item') enabledTypes.add(object.itemKey);
+    });
+  }
+  assert.deepEqual(Array.from(enabledTypes).sort(), ['apple', 'chicken_leg', 'medkit']);
+
+  var baseline = JSON.parse(JSON.stringify(configuration));
+  baseline.patterns.find(function(pattern) { return pattern.patternKey === 'default-generation'; }).pattern.healingItemChance = 0;
+  var baselineWorld = { id: 'same-world', seed: 'same-seed', generatorVersion: configuration.generatorVersion, config: baseline };
+  var itemWorld = { id: 'same-world', seed: 'same-seed', generatorVersion: configuration.generatorVersion, config: configuration };
+  for (var chunkIndex = 0; chunkIndex < 40; chunkIndex += 1) {
+    var before = generateChunk(baselineWorld, chunkIndex).objects.filter(object => object.type !== 'healing_item');
+    var after = generateChunk(itemWorld, chunkIndex).objects.filter(object => object.type !== 'healing_item');
+    assert.deepEqual(after, before, 'healing generation must not alter existing hazard, platform, or orb distributions');
+  }
+
+  var futureConfiguration = JSON.parse(JSON.stringify(configuration));
+  futureConfiguration.snapshotId = 'f'.repeat(64);
+  futureConfiguration.healingItems = [{ itemKey: 'future_berry', name: 'Future Berry', price: 2, healAmount: 2, sortOrder: 4, iconKey: 'berry', isActive: true, generationEnabled: true, generationWeight: 100 }];
+  futureConfiguration.definitions = futureConfiguration.definitions.filter(function(definition) {
+    return !(definition.properties && definition.properties.healingItemKey);
+  });
+  var futureWorld = { id: 'future-world', seed: 'future-catalog-entry', generatorVersion: futureConfiguration.generatorVersion, config: futureConfiguration };
+  var futurePickup;
+  for (var futureIndex = 0; futureIndex < 40 && !futurePickup; futureIndex += 1) {
+    futurePickup = generateChunk(futureWorld, futureIndex).objects.find(object => object.type === 'healing_item');
+  }
+  assert.ok(futurePickup);
+  assert.equal(futurePickup.itemKey, 'future_berry');
+  assert.equal(futurePickup.iconKey, 'berry');
 });

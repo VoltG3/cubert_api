@@ -2,6 +2,7 @@ var express = require('express');
 var rateLimit = require('express-rate-limit').rateLimit;
 var authRouter = require('./auth');
 var missionService = require('../services/missionService');
+var playerGameRestrictionService = require('../services/playerGameRestrictionService');
 var router = express.Router();
 
 var eventLimiter = rateLimit({
@@ -17,6 +18,10 @@ router.use(async function(req, res, next) {
     var session = await authRouter.validateSessionToken(req.cookies.cubert_session);
     if (!session) return res.status(401).json({ error: 'Sign-in required.' });
     req.user = session;
+    if (req.method !== 'GET' && !/^\/run-sessions\/[a-zA-Z0-9-]+\/end$/.test(req.path)) {
+      var restriction = await playerGameRestrictionService.getActiveRestriction(session.id);
+      if (restriction) return res.status(403).json({ error: { code: 'GAME_RESTRICTED', message: 'Game access is temporarily restricted.', restriction: restriction } });
+    }
     next();
   } catch (error) {
     console.error('Mission session error:', error.message);

@@ -5,6 +5,12 @@ var RUN_EVENT_TYPES = new Set(['run_distance_m', 'orb_collected']);
 var TRUSTED_EVENT_TYPES = new Set(['run_distance_m', 'orb_collected', 'arena_hit_confirmed', 'arena_player_defeated']);
 var AVAILABLE_EVENT_TYPES = new Set(['run_distance_m', 'orb_collected']);
 var DISTANCE_REWARD = Object.freeze({ intervalMeters: 300, rewardCoins: 10 });
+var RUN_DISTANCE_SPEED_METERS_PER_SECOND = 50;
+var RUN_START_TIMING_ALLOWANCE_SECONDS = 1;
+var STATISTIC_COLUMNS = new Set([
+  'total_run_distance_m', 'earned_coins', 'collected_orbs', 'arena_hits', 'frags', 'deaths',
+  'run_attempts', 'coins_spent', 'coins_sent', 'coins_received'
+]);
 
 function calculateDistanceReward(previousDistanceMeters, distanceMeters) {
   var milestones = Math.max(0,
@@ -47,6 +53,37 @@ async function ensureWallet(connection, userId) {
   var rows = (await connection.execute('SELECT balance FROM player_wallets WHERE user_id = ? FOR UPDATE', [userId]))[0];
   if (!rows[0]) throw serviceError(404, 'Player progress is unavailable.');
   return Number(rows[0].balance);
+}
+
+async function updateStatistics(connection, userId, changes) {
+  var entries = Object.keys(changes).filter(function(column) {
+    return STATISTIC_COLUMNS.has(column) && Number.isSafeInteger(changes[column]) && changes[column] >= 0;
+  });
+  await connection.execute('INSERT IGNORE INTO player_statistics (user_id) VALUES (?)', [userId]);
+  if (!entries.length) return;
+  var assignments = entries.map(function(column) { return column + ' = ' + column + ' + ?'; });
+  var params = entries.map(function(column) { return changes[column]; });
+  params.push(userId);
+  await connection.execute('UPDATE player_statistics SET ' + assignments.join(', ') + ' WHERE user_id = ?', params);
+}
+
+async function finalizeRun(connection, userId, sessionId, endReason) {
+  var survivalEnd = ['disconnect', 'timeout', 'server_restart'].includes(endReason) ? 'last_event_at' : 'UTC_TIMESTAMP(3)';
+  var rows = (await connection.execute(
+    'SELECT distance_meters AS distanceMeters, GREATEST(0, TIMESTAMPDIFF(MICROSECOND, started_at, ' + survivalEnd + ') DIV 1000) AS survivalMs FROM mission_run_sessions WHERE session_id = ? AND user_id = ? AND ended_at IS NULL FOR UPDATE',
+    [sessionId, userId]
+  ))[0];
+  if (!rows[0]) return false;
+  await connection.execute(
+    'UPDATE mission_run_sessions SET ended_at = UTC_TIMESTAMP(3), end_reason = ? WHERE session_id = ? AND user_id = ? AND ended_at IS NULL',
+    [endReason, sessionId, userId]
+  );
+  await connection.execute('INSERT IGNORE INTO player_statistics (user_id) VALUES (?)', [userId]);
+  await connection.execute(
+    'UPDATE player_statistics SET best_run_distance_m = GREATEST(best_run_distance_m, ?), longest_survival_ms = GREATEST(longest_survival_ms, ?) WHERE user_id = ?',
+    [Number(rows[0].distanceMeters), Number(rows[0].survivalMs), userId]
+  );
+  return true;
 }
 
 async function readState(connection, userId) {
@@ -293,7 +330,7 @@ async function applyVerifiedEvent(userId, event) {
     throw serviceError(400, 'Verified mission event is invalid.');
   }
   if (event.type === 'arena_hit_confirmed' || event.type === 'arena_player_defeated') {
-    if (!event.attackerId || !event.victimId || String(event.attackerId) === String(event.victimId) || event.victimIsPlayer !== true) {
+    if (!event.attackerId || !event.victimId || String(event.attackerId) !== String(userId) || String(event.attackerId) === String(event.victimId) || event.victimIsPlayer !== true) {
       throw serviceError(400, 'Arena mission events require a distinct player victim.');
     }
   }
@@ -313,6 +350,18 @@ async function applyVerifiedEvent(userId, event) {
       extraCoins = distanceReward.coins;
     }
     var processing = await applyProgressEvents(connection, userId, event.eventId, [{ type: event.type, delta: event.delta }], extraCoins);
+    var statisticChanges = { earned_coins: processing.coinCredit };
+    if (event.type === 'arena_hit_confirmed') statisticChanges.arena_hits = event.delta;
+    if (event.type === 'arena_player_defeated') {
+      statisticChanges.frags = event.delta;
+      var deathReceipt = await insertReceipt(connection, event.victimId, {
+        eventId: crypto.createHash('sha256').update(event.eventId + ':death').digest('hex'),
+        type: 'arena_player_death',
+        summary: { attackerId: String(event.attackerId) }
+      });
+      if (deathReceipt) await updateStatistics(connection, event.victimId, { deaths: event.delta });
+    }
+    await updateStatistics(connection, userId, statisticChanges);
     processing.distanceRewardCoins = distanceReward.coins;
     processing.distanceMilestones = distanceReward.milestones;
     processing.distanceRewardTargetMeters = distanceReward.targetMeters;
@@ -330,19 +379,27 @@ async function recordRunEvent(userId, event) {
     throw serviceError(400, 'Orb pickup identifier is invalid.');
   }
   var normalizedEvent = event.type === 'orb_collected' ? Object.assign({}, event, { pickupId: pickupId }) : event;
-  return withTransaction(async function(connection) {
+  var result = await withTransaction(async function(connection) {
     await ensureWallet(connection, userId);
     if (await receiptExists(connection, userId, normalizedEvent)) return finishDuplicateRunEvent(connection, userId, normalizedEvent);
     var sessionRows = (await connection.execute(
-      'SELECT last_sequence AS lastSequence, distance_meters AS distanceMeters, last_orb_distance_meters AS lastOrbDistanceMeters, TIMESTAMPDIFF(MICROSECOND, started_at, NOW()) / 1000000 AS elapsedSeconds FROM mission_run_sessions WHERE session_id = ? AND user_id = ? AND ended_at IS NULL AND started_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR) FOR UPDATE',
+      'SELECT last_sequence AS lastSequence, distance_meters AS distanceMeters, last_orb_distance_meters AS lastOrbDistanceMeters, TIMESTAMPDIFF(MICROSECOND, started_at, NOW(3)) / 1000000 AS elapsedSeconds FROM mission_run_sessions WHERE session_id = ? AND user_id = ? AND ended_at IS NULL AND started_at >= DATE_SUB(NOW(3), INTERVAL 2 HOUR) FOR UPDATE',
       [normalizedEvent.sessionId, userId]
     ))[0];
     var session = sessionRows[0];
-    if (!session) throw serviceError(404, 'Bubble Run session is unavailable.');
+    if (!session) {
+      var unavailableRows = (await connection.execute(
+        'SELECT ended_at AS endedAt FROM mission_run_sessions WHERE session_id = ? AND user_id = ? FOR UPDATE',
+        [normalizedEvent.sessionId, userId]
+      ))[0];
+      if (!unavailableRows[0]) throw serviceError(404, 'Bubble Run session is unavailable.');
+      if (!unavailableRows[0].endedAt) await finalizeRun(connection, userId, normalizedEvent.sessionId, 'timeout');
+      return { sessionUnavailable: true };
+    }
     if (normalizedEvent.sequence !== Number(session.lastSequence) + 1) throw serviceError(409, 'Run event sequence is out of date.');
     var priorDistance = Number(session.distanceMeters);
     var newDistance = normalizedEvent.distanceMeters;
-    var maxDistance = Math.floor(Number(session.elapsedSeconds) * 50 + 2);
+    var maxDistance = Math.floor((Number(session.elapsedSeconds) + RUN_START_TIMING_ALLOWANCE_SECONDS) * RUN_DISTANCE_SPEED_METERS_PER_SECOND + 2);
     if (newDistance < priorDistance || newDistance > maxDistance) throw serviceError(400, 'Run distance is not plausible.');
     var deltaDistance = newDistance - priorDistance;
     if (normalizedEvent.type === 'run_distance_m' && deltaDistance <= 0) throw serviceError(400, 'Run distance must move forward.');
@@ -367,6 +424,11 @@ async function recordRunEvent(userId, event) {
     var distanceReward = calculateDistanceReward(priorDistance, newDistance);
     var extraCoins = distanceReward.coins + (normalizedEvent.type === 'orb_collected' ? 1 : 0);
     var processing = await applyProgressEvents(connection, userId, normalizedEvent.eventId, changes, extraCoins);
+    await updateStatistics(connection, userId, {
+      total_run_distance_m: deltaDistance,
+      collected_orbs: normalizedEvent.type === 'orb_collected' ? 1 : 0,
+      earned_coins: processing.coinCredit
+    });
     processing.distanceRewardCoins = distanceReward.coins;
     processing.distanceMilestones = distanceReward.milestones;
     processing.distanceRewardTargetMeters = distanceReward.targetMeters;
@@ -379,6 +441,8 @@ async function recordRunEvent(userId, event) {
     result.sessionDistanceMeters = newDistance;
     return result;
   });
+  if (result.sessionUnavailable) throw serviceError(410, 'Bubble Run session has ended or expired.');
+  return result;
 }
 
 async function createRunSession(userId, requestedSessionId) {
@@ -406,14 +470,39 @@ async function createRunSession(userId, requestedSessionId) {
     }
     await connection.execute('UPDATE mission_run_sessions SET ended_at = NOW() WHERE user_id = ? AND ended_at IS NULL AND started_at < DATE_SUB(NOW(), INTERVAL 1 DAY)', [userId]);
     await connection.execute('INSERT INTO mission_run_sessions (session_id, user_id) VALUES (?, ?)', [sessionId, userId]);
+    await updateStatistics(connection, userId, { run_attempts: 1 });
     return { sessionId: sessionId, nextSequence: 1 };
   });
 }
 
-async function endRunSession(userId, sessionId) {
+async function endRunSession(userId, sessionId, requestedReason) {
   if (typeof sessionId !== 'string' || !/^[0-9a-f-]{36}$/i.test(sessionId)) throw serviceError(400, 'Run session identifier is invalid.');
-  var result = (await pool.execute('UPDATE mission_run_sessions SET ended_at = NOW() WHERE session_id = ? AND user_id = ? AND ended_at IS NULL', [sessionId, userId]))[0];
-  return { ended: result.affectedRows === 1 };
+  var endReason = ['defeat', 'exit', 'disconnect', 'timeout', 'server_restart'].includes(requestedReason) ? requestedReason : 'exit';
+  return withTransaction(async function(connection) {
+    return { ended: await finalizeRun(connection, userId, sessionId, endReason) };
+  });
+}
+
+async function endActiveRunSessions(userId, requestedReason) {
+  var endReason = ['defeat', 'exit', 'disconnect', 'timeout', 'server_restart'].includes(requestedReason) ? requestedReason : 'disconnect';
+  return withTransaction(async function(connection) {
+    var rows = (await connection.execute(
+      'SELECT session_id AS sessionId FROM mission_run_sessions WHERE user_id = ? AND ended_at IS NULL ORDER BY started_at FOR UPDATE',
+      [userId]
+    ))[0];
+    var ended = 0;
+    for (var row of rows) if (await finalizeRun(connection, userId, row.sessionId, endReason)) ended += 1;
+    return { ended: ended };
+  });
+}
+
+async function recoverActiveRunSessions() {
+  return withTransaction(async function(connection) {
+    var rows = (await connection.execute('SELECT session_id AS sessionId, user_id AS userId FROM mission_run_sessions WHERE ended_at IS NULL ORDER BY started_at FOR UPDATE'))[0];
+    var ended = 0;
+    for (var row of rows) if (await finalizeRun(connection, row.userId, row.sessionId, 'server_restart')) ended += 1;
+    return { ended: ended };
+  });
 }
 
 module.exports = {
@@ -422,5 +511,7 @@ module.exports = {
   createRunSession: createRunSession,
   endRunSession: endRunSession,
   getMissions: getMissions,
-  recordRunEvent: recordRunEvent
+  recordRunEvent: recordRunEvent,
+  endActiveRunSessions: endActiveRunSessions,
+  recoverActiveRunSessions: recoverActiveRunSessions
 };

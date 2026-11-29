@@ -47,6 +47,13 @@ async function ensureMissionCategoryRelations(connection) {
   }
 }
 
+async function ensureMissionRunEndReason(connection, statement) {
+  var columns = (await connection.query(
+    'SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = \'mission_run_sessions\''
+  ))[0].map(function(row) { return row.COLUMN_NAME || row.column_name; });
+  if (!columns.includes('end_reason')) await connection.query(statement);
+}
+
 async function ensureWorldCatalogSchema(connection, statements) {
   async function columns(table) {
     return (await connection.query(
@@ -150,6 +157,8 @@ async function apply(connection, filename) {
     for (var statement of statements) {
       if (filename === '005-sound-recipes.sql' && statement.startsWith('ALTER TABLE sounds')) {
         await ensureSoundColumns(connection, statement);
+      } else if (filename === '017-chat-statistics-transfers.sql' && statement.startsWith('ALTER TABLE mission_run_sessions')) {
+        await ensureMissionRunEndReason(connection, statement);
       } else if (filename === '008-mission-categories.sql' && statement.startsWith('CREATE TABLE IF NOT EXISTS mission_categories')) {
         await connection.query(statement);
         await ensureMissionCategoryColumns(connection);

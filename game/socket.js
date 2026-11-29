@@ -3,6 +3,13 @@ var crypto = require('crypto');
 var pool = require('../db');
 var authRouter = require('../routes/auth');
 var missionService = require('../services/missionService');
+var chatService = require('../services/chatService');
+var chatPresence = require('../services/chatPresence');
+var playerGameRestrictionService = require('../services/playerGameRestrictionService');
+var { createGameSessionService } = require('../services/gameSessionService');
+var { createArenaSessionService } = require('../services/arenaSessionService');
+var { createHealingItemService } = require('../services/healingItemService');
+var duckcoinTransferService = require('../services/duckcoinTransferService');
 var { RoomRegistry } = require('./roomRegistry');
 var { WorldManager } = require('./worldManager');
 var { ArenaManager } = require('./arenaManager');
@@ -44,11 +51,106 @@ function isValidScenePosition(position, scene, world) {
     position.x <= Number(level.worldWidth) - 10 && position.y >= -20 && position.y <= 1000);
 }
 
-function attachGameSocket(server) {
+function attachGameSocket(server, options) {
+  options = options || {};
   var io = new Server(server, { path: '/api/socket.io', serveClient: false });
   var roomRegistry = new RoomRegistry();
   var pendingSocketCleanups = new Set();
+  var chatSendTimesByUser = new Map();
+  var arenaOperationQueues = new Map();
+  var soloWorldSockets = new Map();
   var worldManager = new WorldManager({ roomRegistry: roomRegistry, onChange: publishDirectory });
+  var gameSessionService = options.gameSessionService || createGameSessionService({ missionService: missionService });
+  var arenaSessionService = options.arenaSessionService || createArenaSessionService();
+  var healingItemService = options.healingItemService || createHealingItemService(pool);
+  duckcoinTransferService.setNotifier(function(event) {
+    event.userIds.forEach(function(userId) {
+      var userIdString = String(userId);
+      var balance = event.senderBalance === undefined
+        ? (event.balances || []).find(function(item) { return String(item.userId) === userIdString; })
+        : String(event.transfer.senderId) === userIdString ? { balance: event.senderBalance } : null;
+      io.to(accountRoom(userIdString)).emit('duckcoin:transfer', {
+        type: event.type,
+        transfer: event.transfer,
+        balance: balance ? Number(balance.balance) : undefined
+      });
+      if (event.type === 'created' && String(event.transfer.recipientId) === userIdString) {
+        io.to(accountRoom(userIdString)).emit('duckcoin:offer', { transfer: event.transfer });
+      }
+    });
+  });
+  gameSessionService.start(io);
+  duckcoinTransferService.start();
+
+  function allowChatMessage(userId) {
+    var key = String(userId);
+    var now = Date.now();
+    var recent = (chatSendTimesByUser.get(key) || []).filter(function(time) { return now - time < 10000; });
+    if (recent.length >= 8) {
+      chatSendTimesByUser.set(key, recent);
+      return false;
+    }
+    recent.push(now);
+    chatSendTimesByUser.set(key, recent);
+    return true;
+  }
+
+  function accountRoom(userId) {
+    return 'account:' + String(userId);
+  }
+
+  function enqueueArenaOperation(roomId, operation) {
+    var key = String(roomId || 'unjoined');
+    var previous = arenaOperationQueues.get(key) || Promise.resolve();
+    var next = previous.catch(function() {}).then(operation);
+    arenaOperationQueues.set(key, next);
+    function clear() {
+      if (arenaOperationQueues.get(key) === next) arenaOperationQueues.delete(key);
+    }
+    next.then(clear, clear);
+    return next;
+  }
+
+  function registerSoloWorldSocket(socket, roomId) {
+    var previousRoomId = socket.data.soloWorldId;
+    if (previousRoomId && previousRoomId !== roomId) unregisterSoloWorldSocket(socket);
+    socket.data.soloWorldId = roomId;
+    var sockets = soloWorldSockets.get(roomId) || new Set();
+    sockets.add(socket.id);
+    soloWorldSockets.set(roomId, sockets);
+  }
+
+  function unregisterSoloWorldSocket(socket) {
+    var roomId = socket.data.soloWorldId;
+    if (!roomId) return;
+    socket.data.soloWorldId = null;
+    var sockets = soloWorldSockets.get(roomId);
+    if (!sockets) return;
+    sockets.delete(socket.id);
+    if (!sockets.size) {
+      soloWorldSockets.delete(roomId);
+      worldManager.leave(roomId, 0);
+    }
+  }
+
+  playerGameRestrictionService.setNotifier(function(event) {
+    var active = event.type === 'restricted' ? event.restriction : null;
+    io.sockets.sockets.forEach(function(client) {
+      if (String(client.data.user && client.data.user.id) !== String(event.userId)) return;
+      client.data.gameRestrictionCheckedAt = Date.now();
+      client.data.gameRestriction = active;
+    });
+    io.to(accountRoom(event.userId)).emit('game:restriction', event);
+  });
+
+  async function getSocketRestriction(socket) {
+    var now = Date.now();
+    if (socket.data.gameRestrictionCheckedAt && now - socket.data.gameRestrictionCheckedAt < 1000) return socket.data.gameRestriction;
+    var restriction = await playerGameRestrictionService.getActiveRestriction(socket.data.user.id);
+    socket.data.gameRestriction = restriction;
+    socket.data.gameRestrictionCheckedAt = now;
+    return restriction;
+  }
 
   function publishDirectory() {
     io.to(DIRECTORY_ROOM).emit('rooms:update', roomRegistry.directory(worldManager));
@@ -79,10 +181,11 @@ function attachGameSocket(server) {
   function publishRoom(roomId) {
     var serverTime = Date.now();
     var world = worldManager.get(roomId);
+    var sceneCounts = roomRegistry.sceneCounts(roomId);
     ['lobby', 'arena', 'run'].forEach(function(scene) {
       var players = playersIn(roomId, scene, world);
       roomRegistry.socketsInScene(roomId, scene).forEach(function(socketId) {
-        io.to(socketId).emit('room:players', { roomId: roomId, serverTime: serverTime, players: players });
+        io.to(socketId).emit('room:players', { roomId: roomId, serverTime: serverTime, players: players, sceneCounts: sceneCounts });
         if (scene === 'arena' && world) {
           io.to(socketId).emit('arena:snapshot', {
             roomId: roomId,
@@ -145,6 +248,7 @@ function attachGameSocket(server) {
       }
     }
   });
+  if (typeof options.onArenaManager === 'function') options.onArenaManager(arenaManager);
 
   async function persistPlayerRooms(userId) {
     var activeRooms = roomRegistry.membershipsForUser(userId);
@@ -164,6 +268,7 @@ function attachGameSocket(server) {
       'INSERT IGNORE INTO player_progress (user_id, coins, player_inventory, player_equpement, player_missions, multiplayer_sessions) VALUES (?, 0, JSON_ARRAY(), JSON_OBJECT(), JSON_OBJECT(), JSON_ARRAY())',
       [userId]
     );
+    await pool.execute('INSERT IGNORE INTO player_owned_items (user_id, item_type, item_key) VALUES (?, \'accessory\', \'duck_beak\')', [userId]);
     var profileRows = (await pool.execute('SELECT player_color FROM player_profiles WHERE user_id = ?', [userId]))[0];
     var progressRows = (await pool.execute('SELECT player_equpement FROM player_progress WHERE user_id = ?', [userId]))[0];
     var ownedRows = (await pool.execute('SELECT item_type AS itemType, item_key AS itemKey FROM player_owned_items WHERE user_id = ?', [userId]))[0];
@@ -181,7 +286,8 @@ function attachGameSocket(server) {
     return {
       playerColor: playerColor,
       equippedHatId: equipment.hat === 'none' || owns('hat', equipment.hat) ? equipment.hat || 'none' : 'none',
-      equippedWeaponId: equipment.weapon === 'fist' || owns('weapon', equipment.weapon) ? equipment.weapon || 'fist' : 'fist'
+      equippedWeaponId: equipment.weapon === 'fist' || owns('weapon', equipment.weapon) ? equipment.weapon || 'fist' : 'fist',
+      equippedAccessoryId: equipment.accessory === 'none' || owns('accessory', equipment.accessory) ? equipment.accessory || 'duck_beak' : 'duck_beak'
     };
   }
 
@@ -201,12 +307,14 @@ function attachGameSocket(server) {
 
   async function joinRoom(socket, roomId, callback) {
     var reply = typeof callback === 'function' ? callback : function() {};
+    var restriction = await getSocketRestriction(socket);
+    if (restriction) return reply({ error: 'Game access is temporarily restricted.', code: 'GAME_RESTRICTED', restriction: restriction });
     if (typeof roomId !== 'string' || !ROOM_ID.test(roomId)) return reply({ error: 'Room ID is invalid.' });
     var room = roomRegistry.rooms.get(roomId);
     if (!room) return reply({ error: 'Room ID was not found.' });
     if (roomRegistry.roomForSocket(socket.id) === roomId) {
       var currentScene = roomRegistry.sceneForSocket(socket.id) || 'lobby';
-      return reply({ roomId: roomId, players: playersIn(roomId, currentScene), world: worldManager.bootstrap(roomId), serverTime: Date.now() });
+      return reply({ roomId: roomId, players: playersIn(roomId, currentScene), sceneCounts: roomRegistry.sceneCounts(roomId), world: worldManager.bootstrap(roomId), serverTime: Date.now() });
     }
     var existingWorld = worldManager.get(roomId);
     var worldConfiguration;
@@ -228,6 +336,7 @@ function attachGameSocket(server) {
       playerColor: appearance.playerColor,
       equippedHatId: appearance.equippedHatId,
       equippedWeaponId: appearance.equippedWeaponId,
+      equippedAccessoryId: appearance.equippedAccessoryId,
       x: lobbySpawn.x,
       y: lobbySpawn.y + 10,
       face: 1,
@@ -236,6 +345,7 @@ function attachGameSocket(server) {
     };
     var joined = roomRegistry.join(roomId, Object.assign({ socketId: socket.id }, player));
     if (joined.error) return reply({ error: joined.error });
+    unregisterSoloWorldSocket(socket);
     if (joined.previousRoomId) arenaManager.leave(joined.previousRoomId, player.id, false);
     socket.data.roomId = roomId;
     worldManager.join(roomId, room.visibility, worldConfiguration);
@@ -260,12 +370,67 @@ function attachGameSocket(server) {
     publishRoom(roomId);
     publishDirectory();
     var joinedScene = roomRegistry.sceneForSocket(socket.id) || 'lobby';
-    reply({ roomId: roomId, players: playersIn(roomId, joinedScene), world: worldManager.bootstrap(roomId), serverTime: Date.now() });
+    try {
+      await gameSessionService.attach(player.id, socket.id);
+    } catch (error) {
+      console.error('Game session start error:', error.message);
+    }
+    reply({ roomId: roomId, players: playersIn(roomId, joinedScene), sceneCounts: roomRegistry.sceneCounts(roomId), world: worldManager.bootstrap(roomId), serverTime: Date.now() });
   }
 
   io.on('connection', function(socket) {
     var unregister = authRouter.registerSessionSocket(socket.data.sessionToken, socket);
+    var accountId = String(socket.data.user.id);
+    socket.join(accountRoom(accountId));
+    var wasOffline = chatPresence.add(accountId);
+    socket.emit('chat:presence:snapshot', { userIds: chatPresence.onlineUserIds() });
+    if (wasOffline) io.emit('chat:presence', { userId: accountId, online: true });
     socket.emit('player:identity', socket.data.user);
+    socket.on('chat:send', async function(payload, callback) {
+      if (typeof callback !== 'function') return;
+      if (!allowChatMessage(accountId)) {
+        return callback({ error: { code: 'RATE_LIMITED', message: 'Please wait before sending another chat message.' } });
+      }
+      try {
+        var result = await chatService.sendMessage(accountId, payload);
+        if (!result.duplicate) {
+          await gameSessionService.recordActivity(accountId, socket.id, 'chat_message');
+          var message = result.message;
+          if (message.channel === 'global') io.emit('chat:message', message);
+          else {
+            io.to(accountRoom(message.senderId)).to(accountRoom(message.recipientId)).emit('chat:message', message);
+            if (!await chatService.isMuted(message.recipientId, message.senderId)) {
+              io.to(accountRoom(message.recipientId)).emit('chat:unread', { messageId: message.id, senderId: message.senderId });
+            }
+          }
+        }
+        callback({ ok: true, message: result.message, duplicate: result.duplicate });
+      } catch (error) {
+        if (!error.status || error.status >= 500) console.error('Chat send error:', error.message);
+        callback({ error: { code: error.code || 'CHAT_UNAVAILABLE', message: error.status ? error.message : 'Chat is temporarily unavailable.' } });
+      }
+    });
+    socket.on('session:continue', async function(_payload, callback) {
+      if (typeof callback !== 'function') return;
+      try {
+        var restriction = await getSocketRestriction(socket);
+        if (restriction) return callback({ error: { code: 'GAME_RESTRICTED', message: 'Game access is temporarily restricted.', restriction: restriction } });
+        var result = await gameSessionService.continuePlaying(accountId, socket.id);
+        callback(result.ok ? { ok: true, deadline: result.deadline } : { error: { code: result.code, message: 'Game session is no longer active.' } });
+      } catch (error) {
+        console.error('Session activity update error:', error.message);
+        callback({ error: { code: 'SESSION_UNAVAILABLE', message: 'Your activity could not be saved.' } });
+      }
+    });
+    socket.on('session:input', function(payload) {
+      if (socket.data.gameRestriction && new Date(socket.data.gameRestriction.expiresAt).getTime() > Date.now()) return;
+      var validCodes = ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyA', 'KeyD', 'KeyE', 'KeyQ', 'KeyW'];
+      var now = Date.now();
+      if (!payload || Object.keys(payload).some(function(key) { return key !== 'inputCode'; }) || !validCodes.includes(payload.inputCode) || now - (socket.data.lastSessionInputAt || 0) < 1000) return;
+      socket.data.lastSessionInputAt = now;
+      gameSessionService.recordActivity(accountId, socket.id, 'accepted_input')
+        .catch(function(error) { console.error('Game input activity error:', error.message); });
+    });
     function enqueueRoomOperation(operation) {
       var previous = socket.data.roomOperation || Promise.resolve();
       var next = previous.catch(function() {}).then(operation);
@@ -292,10 +457,76 @@ function attachGameSocket(server) {
       });
     });
     socket.on('room:leave', function(callback) {
-      enqueueRoomOperation(() => leaveRoom(socket)).then(function() {
+      enqueueRoomOperation(async function() {
+        await leaveRoom(socket);
+        await gameSessionService.detach(accountId, socket.id, 'exit');
+      }).then(function() {
         if (typeof callback === 'function') callback({ ok: true });
       }).catch(function() {
         if (typeof callback === 'function') callback({ error: 'Failed to leave the room.' });
+      });
+    });
+    socket.on('arena:enter', function(payload, callback) {
+      enqueueRoomOperation(async function() {
+        var restriction = await getSocketRestriction(socket);
+        if (restriction) return { error: 'Game access is temporarily restricted.', code: 'GAME_RESTRICTED', restriction: restriction };
+        var requestId = payload && payload.requestId;
+        if (!Number.isSafeInteger(requestId) || requestId < 1 || requestId <= (socket.data.lastArenaEntryRequestId || 0)) return { error: 'Arena entry request is stale.' };
+        socket.data.lastArenaEntryRequestId = requestId;
+        var roomId = roomRegistry.roomForSocket(socket.id);
+        var member = roomRegistry.memberForSocket(socket.id);
+        var world = roomId && worldManager.get(roomId);
+        if (!roomId || !member || !world) return { error: 'Join a multiplayer room before entering the arena.' };
+        if (member.scene === 'arena') return { roomId: roomId, players: playersIn(roomId, 'arena', world), sceneCounts: roomRegistry.sceneCounts(roomId), serverTime: Date.now() };
+        if (member.scene !== 'lobby') return { error: 'Return to the lobby before entering the arena.' };
+        var lobby = world.config.levels.find(function(item) { return item.levelKey === 'lobby'; });
+        var arenaStation = lobby && lobby.placements.find(function(placement) { return placement.categoryKey === 'station' && placement.properties.scene === 'arena'; });
+        var interactionDistance = Number(lobby && lobby.settings.interactionDistance) || 60;
+        var stationCenter = arenaStation ? arenaStation.x + arenaStation.width / 2 : null;
+        if (!Number.isFinite(stationCenter) || Math.abs(member.x - stationCenter) >= interactionDistance) return { error: 'Move to the arena station before entering.' };
+        var arenaLevel = world.config.levels.find(function(item) { return item.levelKey === 'arena'; });
+        var spawnPoints = arenaLevel && Object.keys(arenaLevel.spawns).filter(function(key) { return /^arena_\d{2}$/.test(key); }).sort().map(function(key) {
+          return { spawnKey: key, x: arenaLevel.spawns[key].x, y: arenaLevel.spawns[key].y };
+        });
+        var session = await arenaSessionService.getOrStartSession(roomId, member.id);
+        var arenaSettings = Object.assign({}, arenaLevel && arenaLevel.settings.arena, { session: session });
+        var entered = arenaManager.enter(roomId, socket.id, member.id, spawnPoints, arenaSettings, false);
+        if (entered.error) return { error: entered.error };
+        roomRegistry.update(socket.id, { x: entered.x, y: entered.y, face: member.face, scene: 'arena' });
+        socket.data.activeArenaEntryRequestId = requestId;
+        return { roomId: roomId, players: playersIn(roomId, 'arena', world), sceneCounts: roomRegistry.sceneCounts(roomId), serverTime: Date.now() };
+      }).then(function(response) {
+        if (typeof callback === 'function') callback(response);
+        if (response && response.roomId && !response.error) {
+          publishRoom(response.roomId);
+          publishDirectory();
+        }
+      }).catch(function() {
+        if (typeof callback === 'function') callback({ error: 'Arena entry could not be completed.' });
+      });
+    });
+    socket.on('arena:cancel-entry', function(payload, callback) {
+      enqueueRoomOperation(async function() {
+        var roomId = roomRegistry.roomForSocket(socket.id);
+        var member = roomRegistry.memberForSocket(socket.id);
+        var requestId = payload && payload.requestId;
+        if (!roomId || !member || member.scene !== 'arena' || requestId !== socket.data.activeArenaEntryRequestId) return { ok: true };
+        var world = worldManager.get(roomId);
+        var lobby = world && world.config.levels.find(function(item) { return item.levelKey === 'lobby'; });
+        var spawn = lobby && lobby.spawns.return_from_arena;
+        if (!spawn) return { error: 'The lobby return point is unavailable.' };
+        arenaManager.leave(roomId, member.id, false);
+        roomRegistry.update(socket.id, { x: spawn.x, y: spawn.y + 10, face: member.face, scene: 'lobby' });
+        socket.data.activeArenaEntryRequestId = null;
+        return { ok: true, roomId: roomId };
+      }).then(function(response) {
+        if (typeof callback === 'function') callback(response);
+        if (response && response.roomId && !response.error) {
+          publishRoom(response.roomId);
+          publishDirectory();
+        }
+      }).catch(function() {
+        if (typeof callback === 'function') callback({ error: 'Arena entry cancellation could not be completed.' });
       });
     });
     socket.on('player:appearance:refresh', function(_payload, callback) {
@@ -353,9 +584,12 @@ function attachGameSocket(server) {
     }
     socket.on('arena:attack', function(payload, callback) {
       var reply = typeof callback === 'function' ? callback : function() {};
-      enqueueRoomOperation(async function() {
+      enqueueRoomOperation(function() {
+        return enqueueArenaOperation(socket.data.roomId, async function() {
         var actionId = payload && payload.actionId;
         if (typeof actionId !== 'string' || !/^[a-zA-Z0-9-]{8,64}$/.test(actionId)) return { error: 'Arena action identifier is invalid.' };
+        var restriction = await getSocketRestriction(socket);
+        if (restriction) return { error: 'Game access is temporarily restricted.', code: 'GAME_RESTRICTED', restriction: restriction };
         var receipts = socket.data.arenaAttackReceipts || new Map();
         socket.data.arenaAttackReceipts = receipts;
         var now = Date.now();
@@ -379,7 +613,7 @@ function attachGameSocket(server) {
         } catch (error) {
           return finish({ error: 'Equipped weapon could not be validated.' });
         }
-        if (attacker.equippedWeaponId !== appearance.equippedWeaponId || attacker.playerColor !== appearance.playerColor || attacker.equippedHatId !== appearance.equippedHatId) {
+        if (attacker.equippedWeaponId !== appearance.equippedWeaponId || attacker.playerColor !== appearance.playerColor || attacker.equippedHatId !== appearance.equippedHatId || attacker.equippedAccessoryId !== appearance.equippedAccessoryId) {
           roomRegistry.updateAppearance(socket.id, appearance);
           publishRoom(roomId);
         }
@@ -409,10 +643,25 @@ function attachGameSocket(server) {
           weaponEnergyManager.hydrate(attacker.id, appearance.equippedWeaponId, energyBefore, energySettings);
           return finish({ error: 'Weapon charge could not be saved.', weaponEnergy: weaponEnergyManager.snapshot(attacker.id, world.config.weaponSettingsByKey) });
         }
+        if (attackerState.arenaSessionId && typeof arenaSessionService.touchSession === 'function') {
+          try { await arenaSessionService.touchSession(attackerState.arenaSessionId); }
+          catch (sessionError) { console.error('Arena session activity error:', sessionError.message); }
+        }
 
         var eventId = crypto.randomUUID();
         var startedAt = use.usedAt + use.state.activationDelayMs;
         var weaponRange = selection ? selection.range : attackRange(weapon);
+        var reserveUse = targetState ? arenaManager.reserveConsumption(targetState, Number(weapon.damage)) : null;
+        if (reserveUse) {
+          try {
+            var reserveConsumption = await healingItemService.consume(target.id, reserveUse.itemKey, crypto.randomUUID(), reserveUse.quantity);
+            io.to(accountRoom(target.id)).emit('items:inventory', { inventory: reserveConsumption.inventory });
+          } catch (reserveError) {
+            arenaManager.setReserve(roomId, target.id, null, 0, 0, targetState.lifeId, targetState.hpRevision);
+            targetState = arenaManager.get(roomId, target.id);
+            io.to(accountRoom(target.id)).emit('arena:reserve:error', { message: 'HP reserve inventory could not be consumed; reserve was deactivated.' });
+          }
+        }
         var combat = target ? arenaManager.damage(roomId, attacker.id, target.id, Number(weapon.damage), attackerState.lifeId, targetState && targetState.lifeId) : null;
         if (combat && combat.error) return finish({ error: combat.error, weaponEnergy: weaponEnergyManager.snapshot(attacker.id, world.config.weaponSettingsByKey) });
         var effect = {
@@ -441,16 +690,33 @@ function attachGameSocket(server) {
         emitArena(roomId, 'arena:effect', effect);
         arenaManager.addRoomEffect(roomId, effect);
         if (target && combat) {
+          if (combat.defeated) {
+            try {
+              var scoreResult = await arenaSessionService.recordDefeat({
+                sessionId: attackerState.arenaSessionId,
+                eventId: crypto.randomUUID(),
+                attackerId: attacker.id,
+                victimId: target.id
+              });
+              scoreResult.scores.forEach(function(score) {
+                arenaManager.updateScore(roomId, score.userId, Object.assign({}, score, { sessionId: attackerState.arenaSessionId }));
+              });
+            } catch (scoreError) {
+              console.error('Arena session score persistence error:', scoreError.message);
+            }
+          }
           var hitResult;
           try {
             hitResult = await missionService.applyVerifiedEvent(attacker.id, {
-              type: 'arena_hit_confirmed', eventId: eventId, delta: 1, source: 'server'
+              type: 'arena_hit_confirmed', eventId: eventId, delta: 1, source: 'server',
+              attackerId: attacker.id, victimId: target.id, victimIsPlayer: true
             });
             socket.emit('arena:mission', { eventId: eventId, eventType: 'arena_hit_confirmed', result: hitResult });
             if (combat.defeated) {
               var defeatEventId = crypto.randomUUID();
               var defeatResult = await missionService.applyVerifiedEvent(attacker.id, {
-                type: 'arena_player_defeated', eventId: defeatEventId, delta: 1, source: 'server'
+                type: 'arena_player_defeated', eventId: defeatEventId, delta: 1, source: 'server',
+                attackerId: attacker.id, victimId: target.id, victimIsPlayer: true
               });
               socket.emit('arena:mission', { eventId: defeatEventId, eventType: 'arena_player_defeated', result: defeatResult });
             }
@@ -464,6 +730,7 @@ function attachGameSocket(server) {
             expiresAt: startedAt + use.state.effectDurationMs
           });
         }
+        await gameSessionService.recordActivity(attacker.id, socket.id, 'arena_attack');
         publishRoom(roomId);
         return finish({
           ok: true,
@@ -479,22 +746,167 @@ function attachGameSocket(server) {
           weaponEnergy: weaponEnergyManager.snapshot(attacker.id, world.config.weaponSettingsByKey),
           serverTime: Date.now()
         });
+        });
       }).then(reply).catch(function(error) {
         reply({ error: error.status && error.status < 500 ? error.message : 'Arena attack could not be processed.' });
+      });
+    });
+    socket.on('arena:heal', function(payload, callback) {
+      var reply = typeof callback === 'function' ? callback : function() {};
+      enqueueRoomOperation(function() {
+        return enqueueArenaOperation(socket.data.roomId, async function() {
+          var requestId = payload && payload.requestId;
+          var itemKey = payload && payload.itemKey;
+          var lifeId = payload && payload.lifeId;
+          var hpRevision = payload && payload.hpRevision;
+          if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{8,64}$/.test(requestId) || typeof itemKey !== 'string' || typeof lifeId !== 'string' || !Number.isSafeInteger(hpRevision)) {
+            return { error: 'Arena healing request is invalid.' };
+          }
+          var receipts = socket.data.arenaHealReceipts || new Map();
+          socket.data.arenaHealReceipts = receipts;
+          var now = Date.now();
+          receipts.forEach(function(receipt, id) { if (now - receipt.createdAt > 30000) receipts.delete(id); });
+          if (receipts.has(requestId)) return receipts.get(requestId).response;
+          function finish(response) {
+            receipts.set(requestId, { response: response, createdAt: Date.now() });
+            while (receipts.size > 64) receipts.delete(receipts.keys().next().value);
+            return response;
+          }
+          var restriction = await getSocketRestriction(socket);
+          if (restriction) return finish({ error: 'Game access is temporarily restricted.', code: 'GAME_RESTRICTED', restriction: restriction });
+          var roomId = roomRegistry.roomForSocket(socket.id);
+          var world = roomId && worldManager.get(roomId);
+          var member = roomRegistry.memberForSocket(socket.id);
+          if (!roomId || !world || !member || member.scene !== 'arena') return finish({ error: 'Join the multiplayer arena before using healing items.' });
+          var state = arenaManager.get(roomId, member.id);
+          if (!state || !state.alive || state.hp <= 0) return finish({ error: 'Defeated players cannot use healing items.' });
+          if (state.lifeId !== lifeId) return finish({ error: 'Arena avatar life has changed.' });
+          if (state.hpRevision !== hpRevision) return finish({ error: 'Arena health state changed; request was superseded.' });
+          var item = (world.config.healingItems || []).find(function(entry) {
+            return entry.itemKey === itemKey && entry.isActive && Number.isSafeInteger(Number(entry.healAmount));
+          });
+          if (!item) return finish({ error: 'Healing item is unavailable.' });
+          var healAmount = Number(item.healAmount);
+          if (state.maxHp - state.hp < healAmount) return finish({ error: 'Not enough missing health for this item.' });
+          var consumed;
+          try {
+            consumed = await healingItemService.consume(socket.data.user.id, itemKey, requestId);
+          } catch (error) {
+            return finish({ error: error.status && error.status < 500 ? error.message : 'Healing item inventory could not be updated.' });
+          }
+          if (consumed.arenaResult) return finish(Object.assign({ ok: true, requestId: requestId, inventory: consumed.inventory }, consumed.arenaResult));
+          var healed = arenaManager.heal(roomId, member.id, healAmount, lifeId, requestId, itemKey, hpRevision);
+          if (healed.error) return finish({ error: healed.error, inventory: consumed.inventory, consumed: true });
+          try {
+            var storedResult = await healingItemService.recordArenaResult(socket.data.user.id, requestId, healed);
+            healed = storedResult || healed;
+          } catch (error) {
+            console.error('Arena healing receipt error:', error.message);
+          }
+          await gameSessionService.recordActivity(member.id, socket.id, 'arena_heal');
+          publishRoom(roomId);
+          return finish(Object.assign({ ok: true, requestId: requestId, itemKey: itemKey, quantity: consumed.quantity, inventory: consumed.inventory }, healed));
+        });
+      }).then(reply).catch(function(error) {
+        reply({ error: error.status && error.status < 500 ? error.message : 'Arena healing could not be processed.' });
+      });
+    });
+    socket.on('arena:reserve', function(payload, callback) {
+      var reply = typeof callback === 'function' ? callback : function() {};
+      enqueueRoomOperation(function() {
+        return enqueueArenaOperation(socket.data.roomId, async function() {
+          var requestId = payload && payload.requestId;
+          var itemKey = payload && payload.itemKey;
+          var lifeId = payload && payload.lifeId;
+          var hpRevision = payload && payload.hpRevision;
+          if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{8,64}$/.test(requestId) ||
+            !(itemKey === null || typeof itemKey === 'string') || typeof lifeId !== 'string' || !Number.isSafeInteger(hpRevision)) {
+            return { error: 'Arena HP reserve request is invalid.' };
+          }
+          var receipts = socket.data.arenaReserveReceipts || new Map();
+          socket.data.arenaReserveReceipts = receipts;
+          var now = Date.now();
+          receipts.forEach(function(receipt, id) { if (now - receipt.createdAt > 30000) receipts.delete(id); });
+          if (receipts.has(requestId)) return receipts.get(requestId).response;
+          function finish(response) {
+            receipts.set(requestId, { response: response, createdAt: Date.now() });
+            while (receipts.size > 64) receipts.delete(receipts.keys().next().value);
+            return response;
+          }
+          var restriction = await getSocketRestriction(socket);
+          if (restriction) return finish({ error: 'Game access is temporarily restricted.', code: 'GAME_RESTRICTED', restriction: restriction });
+          var roomId = roomRegistry.roomForSocket(socket.id);
+          var world = roomId && worldManager.get(roomId);
+          var member = roomRegistry.memberForSocket(socket.id);
+          var state = roomId && member && arenaManager.get(roomId, member.id);
+          if (!roomId || !world || !member || member.scene !== 'arena' || !state) return finish({ error: 'Join the multiplayer arena before activating an HP reserve.' });
+          var quantity = 0;
+          var healAmount = 0;
+          if (itemKey !== null) {
+            var item = (world.config.healingItems || []).find(function(entry) {
+              return entry.itemKey === itemKey && entry.isActive && Number.isSafeInteger(Number(entry.healAmount));
+            });
+            if (!item) return finish({ error: 'Healing item is unavailable.' });
+            var inventory = await healingItemService.getInventory(member.id);
+            var ownedItem = inventory.find(function(entry) { return entry.itemKey === itemKey; });
+            quantity = ownedItem ? ownedItem.quantity : 0;
+            healAmount = Number(item.healAmount);
+            if (quantity < 1) return finish({ error: 'No healing items remain.' });
+          }
+          var activated = arenaManager.setReserve(roomId, member.id, itemKey, quantity, healAmount, lifeId, hpRevision);
+          if (activated.error) return finish({ error: activated.error });
+          publishRoom(roomId);
+          return finish({ ok: true, roomId: roomId, players: playersIn(roomId, 'arena', world), sceneCounts: roomRegistry.sceneCounts(roomId), serverTime: Date.now() });
+        });
+      }).then(reply).catch(function(error) {
+        reply({ error: error.status && error.status < 500 ? error.message : 'Arena HP reserve could not be updated.' });
       });
     });
     socket.on('world:bootstrap', function(_payload, callback) {
       if (typeof _payload === 'function') callback = _payload;
       if (typeof callback !== 'function') return;
       var roomId = roomRegistry.roomForSocket(socket.id);
+      var isSoloWorld = Boolean(_payload && _payload.solo === true);
+      if (isSoloWorld) {
+        if (roomId) return callback({ error: 'Leave the shared room before requesting a solo world.' });
+        roomId = 'solo-run:' + String(socket.data.user.id);
+      }
       var world = roomId && worldManager.get(roomId);
+      if (isSoloWorld) {
+        registerSoloWorldSocket(socket, roomId);
+        Promise.resolve(world ? world.config : loadWorldConfiguration(pool)).then(function(configuration) {
+          var soloWorld = worldManager.join(roomId, 'solo', configuration);
+          if (!socket.data.soloRunPosition) socket.data.soloRunPosition = { id: String(socket.data.user.id), x: 100, y: 10, scene: 'run', updatedAt: Date.now() };
+          if (!allowChunkRequest()) return callback({ error: 'World request rate limit exceeded.' });
+          callback({ world: worldManager.bootstrap(roomId), chunks: [worldManager.filterChunk(roomId, generateChunk(soloWorld, 0))], soloWorld: true });
+        }).catch(function(error) {
+          console.error('Solo world bootstrap error:', error.message);
+          unregisterSoloWorldSocket(socket);
+          callback({ error: 'Failed to load the solo run world.' });
+        });
+        return;
+      }
       if (!roomId || !world) return callback({ error: 'Join a room before requesting its world.' });
       if (!allowChunkRequest()) return callback({ error: 'World request rate limit exceeded.' });
-      callback({ world: worldManager.bootstrap(roomId), chunks: [worldManager.filterChunk(roomId, generateChunk(world, 0))] });
+      callback({ world: worldManager.bootstrap(roomId), chunks: [worldManager.filterChunk(roomId, generateChunk(world, 0))], soloWorld: false });
+    });
+    socket.on('world:solo:position', function(payload) {
+      var roomId = socket.data.soloWorldId;
+      var world = roomId && worldManager.get(roomId);
+      var current = socket.data.soloRunPosition;
+      if (!world || !payload || payload.worldId !== world.id || !current || !Number.isFinite(payload.x) || !Number.isFinite(payload.y) ||
+        payload.x < 0 || payload.x > (MAX_CHUNK_INDEX + 1) * world.config.chunkWidth || payload.y < -1000 || payload.y > 1000) return;
+      var now = Date.now();
+      var elapsed = Math.max(0, now - current.updatedAt) / 1000;
+      if (now - current.updatedAt < 40 || payload.x < current.x - 20 || payload.x - current.x > elapsed * 800 + 80) return;
+      socket.data.soloRunPosition = { id: String(socket.data.user.id), x: payload.x, y: payload.y, scene: 'run', updatedAt: now };
     });
     socket.on('world:chunks:request', function(payload, callback) {
       if (typeof callback !== 'function') return;
       var roomId = roomRegistry.roomForSocket(socket.id);
+      var soloPosition = !roomId && socket.data.soloWorldId && socket.data.soloRunPosition;
+      if (soloPosition && (!payload || payload.worldId !== (worldManager.get(socket.data.soloWorldId) || {}).id)) soloPosition = null;
+      if (!roomId && soloPosition) roomId = socket.data.soloWorldId;
       var world = roomId && worldManager.get(roomId);
       if (!roomId || !world) return callback({ error: 'Join a room before requesting world chunks.' });
       if (!allowChunkRequest()) return callback({ error: 'World request rate limit exceeded.' });
@@ -503,7 +915,7 @@ function attachGameSocket(server) {
       if (!Array.isArray(indices) || indices.length < 1 || indices.length > 5 || indices.some(index => !Number.isInteger(index) || index < MIN_CHUNK_INDEX || index > MAX_CHUNK_INDEX)) {
         return callback({ error: 'Chunk request is invalid.' });
       }
-      var player = roomRegistry.memberForSocket(socket.id);
+      var player = soloPosition || roomRegistry.memberForSocket(socket.id);
       var centerIndex = player ? Math.floor(Math.max(0, player.x) / world.config.chunkWidth) : -1;
       if (centerIndex < 0 || indices.some(index => Math.abs(index - centerIndex) > 5)) return callback({ error: 'Chunk request is outside the active world area.' });
       try {
@@ -514,7 +926,12 @@ function attachGameSocket(server) {
     });
     socket.on('world:orb:collect', async function(payload, callback) {
       if (typeof callback !== 'function') return;
+      var restriction = await getSocketRestriction(socket);
+      if (restriction) return callback({ error: 'Game access is temporarily restricted.', code: 'GAME_RESTRICTED', restriction: restriction });
       var roomId = roomRegistry.roomForSocket(socket.id);
+      var soloWorld = !roomId && socket.data.soloWorldId && socket.data.soloRunPosition;
+      if (soloWorld && payload && payload.worldId !== (worldManager.get(socket.data.soloWorldId) || {}).id) soloWorld = null;
+      if (!roomId && soloWorld) roomId = socket.data.soloWorldId;
       var world = roomId && worldManager.get(roomId);
       if (!roomId || !world) return callback({ error: 'Join a room before collecting world orbs.' });
       if (!payload || payload.worldId !== world.id || typeof payload.orbId !== 'string' || payload.orbId.length > 200) {
@@ -522,9 +939,9 @@ function attachGameSocket(server) {
       }
       if (!allowOrbCollection()) return callback({ error: 'Orb collection rate limit exceeded.' });
 
-      var player = roomRegistry.memberForSocket(socket.id);
+      var player = soloWorld || roomRegistry.memberForSocket(socket.id);
       if (!player) return callback({ error: 'Join a room before collecting world orbs.' });
-      if (payload.position !== undefined) {
+      if (payload.position !== undefined && !soloWorld) {
         if (!isValidScenePosition(payload.position, player.scene, world)) return callback({ error: 'Orb collection position is invalid.' });
         roomRegistry.update(socket.id, {
           x: payload.position.x,
@@ -553,7 +970,10 @@ function attachGameSocket(server) {
           source: 'server'
         });
         if (worldManager.completeOrb(roomId, world.id, payload.orbId, socket.data.user.id, result)) {
-          io.to(roomId).emit('world:orb:collected', { worldId: world.id, orbId: payload.orbId, collectorId: socket.data.user.id });
+          var collectedEvent = { worldId: world.id, orbId: payload.orbId, collectorId: socket.data.user.id };
+          if (soloWorld) io.to(accountRoom(socket.data.user.id)).emit('world:orb:collected', collectedEvent);
+          else io.to(roomId).emit('world:orb:collected', collectedEvent);
+          await gameSessionService.recordActivity(socket.data.user.id, socket.id, 'orb_collected');
         }
         callback(Object.assign({}, result, { worldId: world.id, orbId: payload.orbId }));
       } catch (error) {
@@ -561,7 +981,50 @@ function attachGameSocket(server) {
         callback({ error: error.status && error.status < 500 ? error.message : 'Orb could not be collected right now.' });
       }
     });
-    socket.on('player:update', function(payload) {
+    socket.on('world:item:collect', async function(payload, callback) {
+      if (typeof callback !== 'function') return;
+      var restriction = await getSocketRestriction(socket);
+      if (restriction) return callback({ error: 'Game access is temporarily restricted.', code: 'GAME_RESTRICTED', restriction: restriction });
+      var roomId = roomRegistry.roomForSocket(socket.id);
+      var soloWorld = !roomId && socket.data.soloWorldId && socket.data.soloRunPosition;
+      if (soloWorld && payload && payload.worldId !== (worldManager.get(socket.data.soloWorldId) || {}).id) soloWorld = null;
+      if (!roomId && soloWorld) roomId = socket.data.soloWorldId;
+      var world = roomId && worldManager.get(roomId);
+      if (!roomId || !world) return callback({ error: 'Join a room before collecting healing items.' });
+      if (!payload || payload.worldId !== world.id || typeof payload.pickupId !== 'string' || payload.pickupId.length > 255) {
+        return callback({ error: 'Healing item collection request is invalid.' });
+      }
+      if (!allowOrbCollection()) return callback({ error: 'Healing item collection rate limit exceeded.' });
+      var player = soloWorld || roomRegistry.memberForSocket(socket.id);
+      if (!player || player.scene !== 'run') return callback({ error: 'Healing items can only be collected during a run.' });
+      var reservation = worldManager.reserveHealingItem(roomId, world.id, payload.pickupId, player);
+      if (reservation.error) return callback({ error: reservation.error });
+      if (reservation.pending) return callback({ error: 'Healing item collection is already being processed.' });
+      if (reservation.alreadyCollected) {
+        return callback({ worldId: world.id, pickupId: payload.pickupId, alreadyCollected: true, collectorId: reservation.userId, itemKey: reservation.itemKey });
+      }
+      try {
+        var result = await healingItemService.claim(socket.data.user.id, world.id, payload.pickupId, reservation.pickup.itemKey);
+        if (worldManager.completeHealingItem(roomId, world.id, payload.pickupId, socket.data.user.id, reservation.pickup.itemKey, result)) {
+          var collectedEvent = {
+            worldId: world.id,
+            pickupId: payload.pickupId,
+            collectorId: result.collectorId || socket.data.user.id,
+            itemKey: reservation.pickup.itemKey
+          };
+          if (soloWorld) io.to(accountRoom(socket.data.user.id)).emit('world:item:collected', collectedEvent);
+          else io.to(roomId).emit('world:item:collected', collectedEvent);
+          if (!result.alreadyCollected) await gameSessionService.recordActivity(socket.data.user.id, socket.id, 'healing_item_collected');
+        }
+        callback(Object.assign({}, result, { worldId: world.id, pickupId: payload.pickupId }));
+      } catch (error) {
+        worldManager.releaseHealingItem(roomId, world.id, payload.pickupId, socket.data.user.id);
+        callback({ error: error.status && error.status < 500 ? error.message : 'Healing item could not be collected right now.' });
+      }
+    });
+    async function processPlayerUpdate(payload) {
+      var restriction = await getSocketRestriction(socket);
+      if (restriction) return;
       if (!socket.data.roomId || !payload || typeof payload !== 'object') return;
       var member = roomRegistry.memberForSocket(socket.id);
       var world = worldManager.get(socket.data.roomId);
@@ -574,6 +1037,10 @@ function attachGameSocket(server) {
       if (member.scene === 'arena' && payload.scene === 'arena') {
         var arenaState = arenaManager.get(socket.data.roomId, socket.data.user.id);
         if (!arenaState || !arenaState.alive || payload.arenaLifeId !== arenaState.lifeId) return;
+        if (arenaState.arenaSessionId && typeof arenaSessionService.touchSession === 'function') {
+          arenaSessionService.touchSession(arenaState.arenaSessionId)
+            .catch(function(error) { console.error('Arena session activity error:', error.message); });
+        }
       }
       var update = Object.assign({}, payload);
       if (member.scene !== payload.scene) {
@@ -623,14 +1090,35 @@ function attachGameSocket(server) {
       if (!result) return;
       if (previousScene === 'arena' && update.scene !== 'arena') arenaManager.leave(result.roomId, member.id, false);
       else if (update.scene === 'arena') arenaManager.updatePosition(result.roomId, member.id, update.x, update.y, update.arenaLifeId);
+      if (result.sceneChanged) {
+        gameSessionService.recordActivity(accountId, socket.id, 'scene_transition')
+          .catch(function(error) { console.error('Game activity update error:', error.message); });
+      }
       publishRoom(result.roomId);
       if (result.sceneChanged) publishDirectory();
+    }
+    socket.on('player:update', function(payload) {
+      var roomId = roomRegistry.roomForSocket(socket.id);
+      var currentScene = roomRegistry.sceneForSocket(socket.id);
+      var operation = function() { return processPlayerUpdate(payload); };
+      if (currentScene === 'arena' || payload && payload.scene === 'arena') {
+        enqueueArenaOperation(roomId, operation).catch(function(error) {
+          console.error('Arena position update error:', error.message);
+        });
+      } else {
+        operation().catch(function(error) { console.error('Player position update error:', error.message); });
+      }
     });
     socket.on('disconnect', function() {
+      unregisterSoloWorldSocket(socket);
       unregister();
+      if (chatPresence.remove(accountId)) io.emit('chat:presence', { userId: accountId, online: false });
       var cleanup = enqueueRoomOperation(() => leaveRoom(socket)).catch(function(error) {
         console.error('Room session cleanup error:', error.message);
       });
+      cleanup.then(function() {
+        return gameSessionService.detach(accountId, socket.id, 'disconnect');
+      }).catch(function(error) { console.error('Game session disconnect error:', error.message); });
       pendingSocketCleanups.add(cleanup);
       cleanup.then(function() { pendingSocketCleanups.delete(cleanup); });
     });
@@ -638,15 +1126,19 @@ function attachGameSocket(server) {
 
   var closeIo = io.close.bind(io);
   io.close = function(callback) {
+    playerGameRestrictionService.setNotifier(null);
     worldManager.shutdown();
     arenaManager.shutdown();
-    return new Promise(function(resolve, reject) {
-      closeIo(function(error) {
-        if (error) return reject(error);
-        Promise.all(Array.from(pendingSocketCleanups)).then(function() {
-          if (typeof callback === 'function') callback();
-          resolve();
-        }, reject);
+    duckcoinTransferService.stop();
+    return gameSessionService.shutdown().then(function() {
+      return new Promise(function(resolve, reject) {
+        closeIo(function(error) {
+          if (error) return reject(error);
+          Promise.all(Array.from(pendingSocketCleanups)).then(function() {
+            if (typeof callback === 'function') callback();
+            resolve();
+          }, reject);
+        });
       });
     });
   };

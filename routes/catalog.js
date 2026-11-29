@@ -72,6 +72,76 @@ router.get('/hats', async function(req, res) {
   }
 });
 
+router.get('/accessories', async function(req, res) {
+  try {
+    var rows = (await pool.execute(
+      'SELECT accessory_key AS accessoryKey, name, price, render_key AS renderKey FROM accessories WHERE is_active = 1 ORDER BY sort_order, id'
+    ))[0];
+    res.set('Cache-Control', 'public, max-age=300').json({ data: rows.map(function(row) {
+      return { accessoryKey: row.accessoryKey, name: row.name, price: row.price, renderKey: row.renderKey };
+    }) });
+  } catch (error) {
+    console.error('Accessory catalog error:', error.message);
+    res.status(500).json({ error: 'Failed to load accessory catalog.' });
+  }
+});
+
+router.get('/healing-items', async function(req, res) {
+  try {
+    var rows = (await pool.execute(
+      'SELECT item_key AS itemKey, name, price, heal_amount AS healAmount, sort_order AS sortOrder, icon_key AS iconKey, generation_enabled AS generationEnabled, generation_weight AS generationWeight FROM healing_items WHERE is_active = 1 ORDER BY sort_order, item_key'
+    ))[0];
+    res.set('Cache-Control', 'public, max-age=60').json({ data: rows.map(function(row) {
+      return {
+        itemKey: row.itemKey,
+        name: row.name,
+        price: Number(row.price),
+        healAmount: Number(row.healAmount),
+        sortOrder: Number(row.sortOrder),
+        iconKey: row.iconKey,
+        generationEnabled: booleanValue(row.generationEnabled),
+        generationWeight: Number(row.generationWeight)
+      };
+    }) });
+  } catch (error) {
+    console.error('Healing item catalog error:', error.message);
+    res.status(500).json({ error: 'Failed to load healing item catalog.' });
+  }
+});
+
+router.get('/arena-bots', async function(req, res) {
+  try {
+    var results = await Promise.all([
+      pool.execute('SELECT profile_key AS profileKey, name, enabled, spawn_weight AS spawnWeight, movement_speed AS movementSpeed, jump_probability AS jumpProbability, double_jump_enabled AS doubleJumpEnabled, platform_usage AS platformUsage, wander_probability AS wanderProbability, idle_duration_ms AS idleDurationMs, direction_change_interval_ms AS directionChangeIntervalMs, separation_enabled AS separationEnabled, respawn_delay_ms AS respawnDelayMs, spawn_protection_ms AS spawnProtectionMs, behavior_key AS behaviorKey FROM arena_bot_profiles ORDER BY profile_key'),
+      pool.execute('SELECT max_bot_count AS maxBotCount FROM arena_bot_settings WHERE arena_key = ?', ['solo_bots'])
+    ]);
+    var profiles = results[0][0].map(function(row) {
+      return {
+        profileKey: row.profileKey,
+        name: row.name,
+        enabled: booleanValue(row.enabled),
+        spawnWeight: Number(row.spawnWeight),
+        movementSpeed: Number(row.movementSpeed),
+        jumpProbability: Number(row.jumpProbability),
+        doubleJumpEnabled: booleanValue(row.doubleJumpEnabled),
+        platformUsage: Number(row.platformUsage),
+        wanderProbability: Number(row.wanderProbability),
+        idleDurationMs: Number(row.idleDurationMs),
+        directionChangeIntervalMs: Number(row.directionChangeIntervalMs),
+        separationEnabled: booleanValue(row.separationEnabled),
+        respawnDelayMs: Number(row.respawnDelayMs),
+        spawnProtectionMs: Number(row.spawnProtectionMs),
+        behaviorKey: row.behaviorKey
+      };
+    });
+    var maximum = results[1][0][0] ? Number(results[1][0][0].maxBotCount) : 8;
+    res.set('Cache-Control', 'public, max-age=60').json({ profiles: profiles, maxBotCount: maximum });
+  } catch (error) {
+    console.error('Arena bot configuration error:', error.message);
+    res.status(500).json({ error: 'Failed to load Arena bot configuration.' });
+  }
+});
+
 router.get('/sounds', async function(req, res) {
   try {
     var rows = (await pool.execute(

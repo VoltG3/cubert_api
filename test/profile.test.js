@@ -34,6 +34,15 @@ test('player profile colors are validated, session-owned, persistent, and return
     assert.equal(profile.status, 200);
     assert.equal((await profile.json()).playerColor, '#00FFFF');
 
+    var initialGameProgress = await fetch(base + '/api/game/progress', { headers: { cookie: cookie } });
+    assert.equal(initialGameProgress.status, 200);
+    var initialProgress = await initialGameProgress.json();
+    assert.equal(initialProgress.player_equpement.accessory, 'duck_beak');
+    assert.ok(initialProgress.player_inventory.includes('duck_beak'));
+    var accessories = await fetch(base + '/api/catalog/accessories');
+    assert.equal(accessories.status, 200);
+    assert.ok((await accessories.json()).data.some(item => item.accessoryKey === 'duck_beak'));
+
     var invalid = await fetch(base + '/api/game/profile', {
       method: 'PUT',
       headers: { cookie: cookie, 'content-type': 'application/json' },

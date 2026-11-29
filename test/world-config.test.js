@@ -10,6 +10,14 @@ test.after(function() { return pool.end(); });
 test('normalizes active levels, relative spawn markers, and positive non-100 generation weights', function() {
   var config = fixture.createWorldConfiguration();
   assert.equal(config.levels.length, 3);
+  var lobbyStations = config.levels.find(function(level) { return level.levelKey === 'lobby'; }).placements.filter(function(placement) { return placement.categoryKey === 'station'; });
+  assert.deepEqual(lobbyStations.find(function(placement) { return placement.objectKey === 'station_hat_shop'; }).properties, { interaction: 'hats' });
+  assert.deepEqual(lobbyStations.find(function(placement) { return placement.objectKey === 'station_accessory_shop'; }).properties, { interaction: 'accessories' });
+  assert.deepEqual(lobbyStations.find(function(placement) { return placement.objectKey === 'station_items_shop'; }).properties, { interaction: 'items' });
+  assert.deepEqual(config.healingItems.map(function(item) { return [item.itemKey, item.healAmount, item.generationWeight]; }), [
+    ['apple', 5, 70], ['chicken_leg', 15, 25], ['medkit', 50, 5]
+  ]);
+  assert.ok(config.definitions.some(function(definition) { return definition.properties.healingItemKey === 'apple'; }));
   assert.equal(config.patterns.length, 6);
   assert.equal(config.patterns.reduce(function(total, pattern) { return total + pattern.weight; }, 0), 200);
   assert.deepEqual(config.levels.find(function(level) { return level.levelKey === 'lobby'; }).spawns, {
@@ -27,6 +35,13 @@ test('normalizes active levels, relative spawn markers, and positive non-100 gen
 
 test('loads eight unique arena spawn placements that do not overlap blocking geometry', async function() {
   var config = await loadWorldConfiguration();
+  var lobbyStations = config.levels.find(function(level) { return level.levelKey === 'lobby'; }).placements.filter(function(placement) { return placement.categoryKey === 'station'; });
+  assert.equal(lobbyStations.length, 7);
+  assert.equal(lobbyStations.find(function(placement) { return placement.objectKey === 'station_items_shop'; }).x, 605);
+  assert.equal(lobbyStations.find(function(placement) { return placement.objectKey === 'station_items_shop'; }).properties.interaction, 'items');
+  assert.equal(config.healingItems.length, 3);
+  assert.equal(lobbyStations.find(function(placement) { return placement.objectKey === 'station_accessory_shop'; }).x, 455);
+  assert.equal(lobbyStations.find(function(placement) { return placement.objectKey === 'station_accessory_shop'; }).properties.interaction, 'accessories');
   var arena = config.levels.find(function(level) { return level.levelKey === 'arena'; });
   assert.equal(config.weapons.length, 21);
   assert.equal(config.weaponSettingsByKey.fist.maxCharges, 10);
@@ -58,6 +73,10 @@ test('rejects invalid weights, missing spawns, and non-finite world placements',
   var invalidPlacement = fixture.createRawWorldConfiguration();
   invalidPlacement.placements[0].x = Infinity;
   assert.throws(function() { normalizeWorldConfiguration(invalidPlacement); }, /finite number/i);
+
+  var invalidStationAction = fixture.createRawWorldConfiguration();
+  invalidStationAction.definitions.find(function(definition) { return definition.objectKey === 'station_accessory_shop'; }).definitionProperties.interaction = 'accessory';
+  assert.throws(function() { normalizeWorldConfiguration(invalidStationAction); }, /unsupported action/i);
 
   var inactiveDefinition = fixture.createRawWorldConfiguration();
   inactiveDefinition.patternPlacements[0].definitionIsActive = 0;

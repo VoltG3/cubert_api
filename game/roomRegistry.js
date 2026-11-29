@@ -1,13 +1,13 @@
 var crypto = require('crypto');
 
 var MAX_PLAYERS = 8;
-var PUBLIC_ROOMS = Array.from({ length: 5 }, function(_, index) {
+var PUBLIC_ROOMS = Array.from({ length: 6 }, function(_, index) {
   var number = index + 1;
   return { id: 'lobby-' + number, label: 'Lobby ' + number, visibility: 'public', maxPlayers: MAX_PLAYERS };
 });
 
 function RoomRegistry({ idFactory } = {}) {
-  this.idFactory = idFactory || function() { return crypto.randomBytes(18).toString('base64url'); };
+  this.idFactory = idFactory || function() { return crypto.randomBytes(6).toString('base64url'); };
   this.rooms = new Map();
   this.socketMemberships = new Map();
   this.userMemberships = new Map();
@@ -40,6 +40,7 @@ RoomRegistry.prototype.join = function(roomId, player) {
     playerColor: player.playerColor || '#00FFFF',
     equippedHatId: player.equippedHatId || 'none',
     equippedWeaponId: player.equippedWeaponId || 'fist',
+    equippedAccessoryId: player.equippedAccessoryId || 'duck_beak',
     hp: null,
     maxHp: null,
     arenaAlive: null,
@@ -92,6 +93,7 @@ RoomRegistry.prototype.updateAppearance = function(socketId, appearance) {
   player.playerColor = appearance.playerColor;
   player.equippedHatId = appearance.equippedHatId;
   player.equippedWeaponId = appearance.equippedWeaponId;
+  player.equippedAccessoryId = appearance.equippedAccessoryId;
   return { roomId: roomId };
 };
 
@@ -102,20 +104,54 @@ RoomRegistry.prototype.updateArena = function(socketId, state) {
   if (!player) return null;
   if (!state) {
     player.hp = null;
+    player.arenaBaseHp = null;
+    player.arenaReserveHp = null;
+    player.arenaReserveItemKey = null;
+    player.arenaReserveHealAmount = null;
+    player.arenaReserveCapacity = null;
+    player.arenaReserveConsumedUnits = null;
     player.maxHp = null;
+    player.arenaHpRevision = null;
     player.arenaAlive = null;
     player.respawnAt = null;
     player.spawnProtectionUntil = null;
     player.arenaLifeId = null;
+    player.arenaLifecycle = null;
+    player.arenaSpawnEffectStartedAt = null;
+    player.arenaSessionId = null;
+    player.arenaFrags = null;
+    player.arenaDeaths = null;
+    player.arenaKdRatio = null;
+    player.arenaSessionScores = [];
+    player.arenaLifecycleEvent = null;
+    player.arenaHealingEvent = null;
     player.cosmeticEffects = [];
     return { roomId: roomId };
   }
   player.hp = state.hp;
+  player.arenaBaseHp = state.baseHp;
+  player.arenaReserveHp = state.reserveHp;
+  player.arenaReserveItemKey = state.reserveItemKey;
+  player.arenaReserveHealAmount = state.reserveHealAmount;
+  player.arenaReserveCapacity = state.reserveCapacity;
+  player.arenaReserveConsumedUnits = state.reserveConsumedUnits;
   player.maxHp = state.maxHp;
+  player.arenaHpRevision = state.hpRevision;
   player.arenaAlive = Boolean(state.alive);
   player.respawnAt = state.respawnAt;
   player.spawnProtectionUntil = state.spawnProtectionUntil;
   player.arenaLifeId = state.lifeId;
+  player.arenaLifecycle = state.lifecycle || (state.alive ? 'active' : 'defeated');
+  player.arenaSpawnEffectStartedAt = state.spawnEffectStartedAt;
+  player.arenaSessionId = state.arenaSessionId || null;
+  player.arenaFrags = Number(state.frags) || 0;
+  player.arenaDeaths = Number(state.deaths) || 0;
+  player.arenaKdRatio = player.arenaDeaths ? player.arenaFrags / player.arenaDeaths : null;
+  player.arenaSessionScores = Array.isArray(state.arenaSessionScores) ? state.arenaSessionScores.map(function(score) {
+    return { userId: String(score.userId), name: score.name, color: score.color, frags: score.frags, deaths: score.deaths, kdRatio: score.kdRatio };
+  }) : [];
+  player.arenaLifecycleEvent = state.lifecycleEvent ? Object.assign({}, state.lifecycleEvent) : null;
+  player.arenaHealingEvent = state.healingEvent ? Object.assign({}, state.healingEvent) : null;
   player.cosmeticEffects = Array.isArray(state.cosmeticEffects) ? state.cosmeticEffects.map(function(effect) {
     return { eventId: effect.eventId, effectKey: effect.effectKey, startedAt: effect.startedAt, expiresAt: effect.expiresAt };
   }) : [];
@@ -132,6 +168,7 @@ RoomRegistry.prototype.players = function(roomId) {
       playerColor: player.playerColor,
       equippedHatId: player.equippedHatId,
       equippedWeaponId: player.equippedWeaponId,
+      equippedAccessoryId: player.equippedAccessoryId,
       x: player.x,
       y: player.y,
       face: player.face,
@@ -139,15 +176,40 @@ RoomRegistry.prototype.players = function(roomId) {
     };
     if (player.scene === 'arena') {
       snapshot.hp = player.hp;
+      snapshot.arenaBaseHp = player.arenaBaseHp;
+      snapshot.arenaReserveHp = player.arenaReserveHp;
+      snapshot.arenaReserveItemKey = player.arenaReserveItemKey;
+      snapshot.arenaReserveHealAmount = player.arenaReserveHealAmount;
+      snapshot.arenaReserveCapacity = player.arenaReserveCapacity;
+      snapshot.arenaReserveConsumedUnits = player.arenaReserveConsumedUnits;
       snapshot.maxHp = player.maxHp;
+      snapshot.arenaHpRevision = player.arenaHpRevision;
       snapshot.arenaAlive = player.arenaAlive;
       snapshot.respawnAt = player.respawnAt;
       snapshot.spawnProtectionUntil = player.spawnProtectionUntil;
       snapshot.arenaLifeId = player.arenaLifeId;
+      snapshot.arenaLifecycle = player.arenaLifecycle;
+      snapshot.arenaSpawnEffectStartedAt = player.arenaSpawnEffectStartedAt;
+      snapshot.arenaSessionId = player.arenaSessionId;
+      snapshot.arenaFrags = player.arenaFrags;
+      snapshot.arenaDeaths = player.arenaDeaths;
+      snapshot.arenaKdRatio = player.arenaKdRatio;
+      snapshot.arenaSessionScores = player.arenaSessionScores.map(function(score) { return Object.assign({}, score); });
+      snapshot.arenaLifecycleEvent = player.arenaLifecycleEvent && Object.assign({}, player.arenaLifecycleEvent);
+      snapshot.arenaHealingEvent = player.arenaHealingEvent && Object.assign({}, player.arenaHealingEvent);
       snapshot.cosmeticEffects = player.cosmeticEffects.filter(function(effect) { return effect.expiresAt > Date.now(); });
     }
     return snapshot;
   }) : [];
+};
+
+RoomRegistry.prototype.sceneCounts = function(roomId) {
+  var counts = { lobby: 0, arena: 0, run: 0 };
+  var room = this.rooms.get(roomId);
+  if (room) room.members.forEach(function(player) {
+    if (Object.prototype.hasOwnProperty.call(counts, player.scene)) counts[player.scene] += 1;
+  });
+  return counts;
 };
 
 RoomRegistry.prototype.socketsInScene = function(roomId, scene) {
@@ -199,11 +261,11 @@ RoomRegistry.prototype.directory = function(worldManager, now) {
           playerColor: player.playerColor,
           equippedHatId: player.equippedHatId,
           equippedWeaponId: player.equippedWeaponId,
+          equippedAccessoryId: player.equippedAccessoryId,
           scene: player.scene
         };
       });
-      var sceneCounts = { lobby: 0, arena: 0, run: 0 };
-      players.forEach(player => { sceneCounts[player.scene] += 1; });
+      var sceneCounts = this.sceneCounts(definition.id);
       var world = worldManager && worldManager.get(definition.id);
       return { id: definition.id, label: definition.label, visibility: 'public', playerCount: players.length, maxPlayers: definition.maxPlayers, isFull: players.length >= definition.maxPlayers, worldStatus: world ? world.status : 'ready', resetAt: world && world.status === 'reset_pending' ? new Date(world.resetAt).toISOString() : null, players: players, sceneCounts: sceneCounts };
     })

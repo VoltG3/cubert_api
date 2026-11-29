@@ -57,6 +57,43 @@ function connectSocket(url, cookie) {
   });
 }
 
+function createTestArenaSessionService() {
+  var sessions = new Map();
+  var scores = new Map();
+  var events = new Set();
+  function getRecord(sessionId, userId) {
+    var key = sessionId + ':' + String(userId);
+    if (!scores.has(key)) scores.set(key, { userId: String(userId), frags: 0, deaths: 0 });
+    return scores.get(key);
+  }
+  function getScore(sessionId, userId) {
+    var score = getRecord(sessionId, userId);
+    return { userId: score.userId, name: 'Player ' + score.userId, color: '#00ffff', frags: score.frags, deaths: score.deaths, kdRatio: score.deaths ? score.frags / score.deaths : null };
+  }
+  return {
+    getOrStartSession: async function(roomId, userId) {
+      if (!sessions.has(roomId)) sessions.set(roomId, crypto.randomUUID());
+      var sessionId = sessions.get(roomId);
+      var sessionScores = Array.from(scores.entries()).filter(entry => entry[0].startsWith(sessionId + ':')).map(entry => getScore(sessionId, entry[1].userId));
+      if (!sessionScores.some(score => score.userId === String(userId))) sessionScores.push(getScore(sessionId, userId));
+      return { sessionId: sessionId, score: getScore(sessionId, userId), scores: sessionScores, sessionStartedAt: Date.now() };
+    },
+    recordDefeat: async function(input) {
+      var duplicate = events.has(input.eventId);
+      if (!duplicate) {
+        events.add(input.eventId);
+        getRecord(input.sessionId, input.attackerId).frags += 1;
+        getRecord(input.sessionId, input.victimId).deaths += 1;
+      }
+      return { duplicate: duplicate, scores: [getScore(input.sessionId, input.attackerId), getScore(input.sessionId, input.victimId)] };
+    },
+    touchSession: async function() { return true; },
+    loadScores: async function(sessionId) {
+      return Array.from(scores.entries()).filter(entry => entry[0].startsWith(sessionId + ':')).map(entry => getScore(sessionId, entry[1].userId));
+    }
+  };
+}
+
 test('Socket.IO requires an active login and isolates 8-player rooms', async function() {
   var connection = await pool.getConnection();
   var originalExecute = pool.execute;
@@ -65,6 +102,9 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
   var ioServer;
   var clients = [];
   var cookies = [];
+  var healingStock = new Map();
+  var healingClaims = new Map();
+  var arenaManagerForTest = null;
   try {
     await connection.beginTransaction();
     pool.execute = connection.execute.bind(connection);
@@ -77,6 +117,7 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     }
     var firstUserId = (await connection.execute('SELECT id FROM users WHERE username = ?', [usernames[0]]))[0][0].id;
     var secondUserId = (await connection.execute('SELECT id FROM users WHERE username = ?', [usernames[1]]))[0][0].id;
+    healingStock.set(String(firstUserId) + ':apple', 1);
     await connection.execute('INSERT INTO player_profiles (user_id, player_color) VALUES (?, ?)', [firstUserId, '#123ABC']);
     await connection.execute('INSERT INTO player_profiles (user_id, player_color) VALUES (?, ?)', [secondUserId, '#654321']);
     await connection.execute('INSERT INTO player_owned_items (user_id, item_type, item_key) VALUES (?, \'hat\', \'cap\'), (?, \'hat\', \'party\'), (?, \'hat\', \'party\')', [firstUserId, firstUserId, secondUserId]);
@@ -85,7 +126,42 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
       [firstUserId, secondUserId]
     );
     server = http.createServer(app);
-    ioServer = attachGameSocket(server);
+    ioServer = attachGameSocket(server, {
+      gameSessionService: {
+        start: async function() {},
+        attach: async function() { return { sessionId: 'test-session' }; },
+        detach: async function() { return { ok: true }; },
+        recordActivity: async function() { return { ok: true }; },
+        continuePlaying: async function() { return { ok: true }; },
+        shutdown: async function() {}
+      },
+      arenaSessionService: createTestArenaSessionService(),
+      onArenaManager: function(manager) { arenaManagerForTest = manager; },
+      healingItemService: {
+        claim: async function(userId, worldId, pickupId, itemKey) {
+          var key = worldId + ':' + pickupId;
+          if (healingClaims.has(key)) {
+            var old = healingClaims.get(key);
+            return { worldId: worldId, pickupId: pickupId, collectorId: String(old.userId), itemKey: old.itemKey, alreadyCollected: true };
+          }
+          healingClaims.set(key, { userId: String(userId), itemKey: itemKey });
+          var inventoryKey = String(userId) + ':' + itemKey;
+          var quantity = (healingStock.get(inventoryKey) || 0) + 1;
+          healingStock.set(inventoryKey, quantity);
+          return { worldId: worldId, pickupId: pickupId, collectorId: String(userId), itemKey: itemKey, quantity: 1, inventory: [{ itemKey: itemKey, quantity: quantity }] };
+        },
+        consume: async function(userId, itemKey) {
+          var inventoryKey = String(userId) + ':' + itemKey;
+          var quantity = healingStock.get(inventoryKey) || 0;
+          if (!quantity) { var error = new Error('No healing items remain.'); error.status = 409; throw error; }
+          quantity -= 1;
+          if (quantity) healingStock.set(inventoryKey, quantity);
+          else healingStock.delete(inventoryKey);
+          return { itemKey: itemKey, quantity: quantity, healAmount: itemKey === 'apple' ? 5 : itemKey === 'chicken_leg' ? 15 : 50, balance: 0, inventory: quantity ? [{ itemKey: itemKey, quantity: quantity }] : [], message: 'Healing item used.' };
+        },
+        recordArenaResult: async function(_userId, _requestId, result) { return result; }
+      }
+    });
     await new Promise(resolve => server.listen(0, resolve));
     var base = 'http://127.0.0.1:' + server.address().port;
     await assert.rejects(connectSocket(base, null), /unauthorized/);
@@ -108,13 +184,14 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     var initialDirectoryEvent = waitForEvent(first.socket, 'rooms:snapshot');
     assert.deepEqual(await emit(first.socket, 'rooms:subscribe', {}), { ok: true });
     var initialDirectory = await initialDirectoryEvent;
-    assert.equal(initialDirectory.rooms.length, 5);
-    assert.deepEqual(initialDirectory.rooms.map(room => room.id), ['lobby-1', 'lobby-2', 'lobby-3', 'lobby-4', 'lobby-5']);
+    assert.equal(initialDirectory.rooms.length, 6);
+    assert.deepEqual(initialDirectory.rooms.map(room => room.id), ['lobby-1', 'lobby-2', 'lobby-3', 'lobby-4', 'lobby-5', 'lobby-6']);
     var created = await emit(first.socket, 'room:create', { username: 'forged-name' });
-    assert.match(created.roomId, /^[A-Za-z0-9_-]{24}$/);
+    assert.match(created.roomId, /^[A-Za-z0-9_-]{8}$/);
     assert.equal(created.players[0].username, usernames[0]);
     assert.equal(created.players[0].x, 1044, 'room start x is loaded from the lobby.start marker');
     assert.equal(created.players[0].y, 82, 'room start y combines the spawn floor height and player half-height');
+    assert.deepEqual(created.sceneCounts, { lobby: 1, arena: 0, run: 0 });
     assert.equal(created.players[0].playerColor, '#123ABC');
     assert.equal(created.players[0].displayName, usernames[0]);
     assert.equal(created.players[0].equippedHatId, 'cap');
@@ -163,9 +240,12 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     var orbEntry = orbChunks.chunks.flatMap(chunk => chunk.objects.map(object => ({ chunk: chunk, object: object })))
       .find(entry => entry.object.type === 'orb');
     assert.ok(orbEntry, 'the test world should provide at least one orb in its first five chunks');
-    var runUpdate = waitForEvent(first.socket, 'room:players');
+    var runUpdate = waitForEventMatching(first.socket, 'room:players', snapshot => snapshot.players.some(player => player.id === firstUserId && player.scene === 'run'));
+    var lobbyOccupancyUpdate = waitForEventMatching(second.socket, 'room:players', snapshot => snapshot.sceneCounts && snapshot.sceneCounts.run === 1);
     first.socket.emit('player:update', { x: orbEntry.object.centerX, y: orbEntry.object.heightAboveGround, face: 1, scene: 'run', transitionReason: 'enter_run' });
-    assert.equal((await runUpdate).players.find(player => player.id === firstUserId).scene, 'run');
+    var runSnapshot = await runUpdate;
+    assert.equal(runSnapshot.players.find(player => player.id === firstUserId).scene, 'run');
+    assert.deepEqual((await lobbyOccupancyUpdate).sceneCounts, { lobby: 1, arena: 0, run: 1 });
     await new Promise(resolve => setTimeout(resolve, 45));
     var orbPositionUpdate = waitForEvent(first.socket, 'room:players');
     first.socket.emit('player:update', { x: orbEntry.object.centerX + 100, y: orbEntry.object.heightAboveGround, face: 1, scene: 'run' });
@@ -235,6 +315,11 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     assert.equal(updated.players.find(player => player.username === usernames[1]).playerColor, '#654321');
 
     var other = await loginAndConnect(usernames[9]);
+    var personalWorld = await emit(other.socket, 'world:bootstrap', { solo: true });
+    assert.equal(personalWorld.soloWorld, true);
+    assert.equal(personalWorld.world.config.healingItems.length, 3);
+    assert.equal(personalWorld.chunks[0].chunkIndex, 0);
+    assert.match((await emit(other.socket, 'world:item:collect', { worldId: personalWorld.world.worldId, pickupId: 'spoofed-healing-id' })).error, /not available/);
     var otherRoom = await emit(other.socket, 'room:create', {});
     assert.notEqual(otherRoom.roomId, created.roomId);
     assert.equal(otherRoom.players.length, 1);
@@ -290,22 +375,35 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     await otherAtStation;
     await new Promise(resolve => setTimeout(resolve, 50));
 
-    var firstArenaSnapshotEvent = waitForEvent(reconnectedSocket, 'room:players');
-    reconnectedSocket.emit('player:update', { x: 0, y: 0, face: 1, scene: 'arena', transitionReason: 'enter_arena' });
-    var firstArenaSnapshot = await firstArenaSnapshotEvent;
+    var firstArenaEntry = await emit(reconnectedSocket, 'arena:enter', { requestId: 1 });
+    assert.equal(firstArenaEntry.error, undefined);
+    assert.equal(firstArenaEntry.players.find(player => player.id === firstUserId).scene, 'arena');
+    var firstArenaCancelEvent = waitForEvent(reconnectedSocket, 'room:players');
+    assert.deepEqual(await emit(reconnectedSocket, 'arena:cancel-entry', { requestId: 1 }), { ok: true, roomId: rejoined.roomId });
+    var cancelledArena = await firstArenaCancelEvent;
+    assert.equal(cancelledArena.players.find(player => player.id === firstUserId).scene, 'lobby');
+    var awayFromStation = await emit(reconnectedSocket, 'arena:enter', { requestId: 2 });
+    assert.match(awayFromStation.error, /arena station/);
+    var returnToStation = waitForEvent(reconnectedSocket, 'room:players');
+    reconnectedSocket.emit('player:update', { x: 1705, y: 10, face: 1, scene: 'lobby' });
+    await returnToStation;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    var firstArenaSnapshot = await emit(reconnectedSocket, 'arena:enter', { requestId: 3 });
     var firstArenaPlayer = firstArenaSnapshot.players.find(player => player.id === firstUserId);
+    assert.deepEqual(await emit(reconnectedSocket, 'arena:cancel-entry', { requestId: 1 }), { ok: true });
+    var stillInArena = await emit(reconnectedSocket, 'arena:enter', { requestId: 4 });
+    assert.equal(stillInArena.players.find(player => player.id === firstUserId).scene, 'arena');
     assert.equal(firstArenaPlayer.scene, 'arena');
     assert.equal(firstArenaPlayer.hp, 100);
     assert.equal(firstArenaPlayer.playerColor, '#A0B1C2');
     assert.equal(firstArenaPlayer.equippedHatId, 'party');
+    assert.equal(firstArenaPlayer.equippedAccessoryId, 'duck_beak');
     assert.equal(firstArenaPlayer.x === 0, false, 'the server ignores the client transition position');
     assert.equal(firstArenaPlayer.weaponEnergy.weapons.fist.charges, 10);
     assert.equal(firstArenaPlayer.weaponEnergy.weapons.fist.maxCharges, 10);
     assert.equal(firstArenaPlayer.weaponEnergy.weapons.fist.attackCooldownMs, 300);
 
-    var secondArenaSnapshotEvent = waitForEvent(reconnectedSocket, 'room:players');
-    other.socket.emit('player:update', { x: 0, y: 0, face: -1, scene: 'arena', transitionReason: 'enter_arena' });
-    var secondArenaSnapshot = await secondArenaSnapshotEvent;
+    var secondArenaSnapshot = await emit(other.socket, 'arena:enter', { requestId: 1 });
     var secondArenaPlayer = secondArenaSnapshot.players.find(player => String(player.id) === String(otherRoom.players[0].id));
     assert.equal(secondArenaPlayer.scene, 'arena');
     assert.equal(secondArenaPlayer.hp, 100);
@@ -331,6 +429,44 @@ test('Socket.IO requires an active login and isolates 8-player rooms', async fun
     assert.equal(secondPositionSnapshot.players.find(player => String(player.id) === String(otherRoom.players[0].id)).x, 525);
     var protectionUntil = Math.max(firstArenaPlayer.spawnProtectionUntil, secondArenaPlayer.spawnProtectionUntil);
     await new Promise(resolve => setTimeout(resolve, Math.max(0, protectionUntil - Date.now()) + 10));
+
+    var fullHealthHeal = await emit(reconnectedSocket, 'arena:heal', {
+      requestId: crypto.randomUUID(), itemKey: 'apple', lifeId: firstArenaPlayer.arenaLifeId, hpRevision: 0
+    });
+    assert.match(fullHealthHeal.error, /missing health/);
+    assert.equal(healingStock.get(String(firstUserId) + ':apple'), 1);
+    var damagedPlayerEvent = waitForEvent(reconnectedSocket, 'room:players');
+    var priorDamage = arenaManagerForTest.damage(rejoined.roomId, secondArenaPlayer.id, firstArenaPlayer.id, 20, secondArenaPlayer.arenaLifeId, firstArenaPlayer.arenaLifeId);
+    assert.equal(priorDamage.hp, 80);
+    var damagedSnapshot = await damagedPlayerEvent;
+    var woundedPlayer = damagedSnapshot.players.find(player => String(player.id) === String(firstUserId));
+    assert.equal(woundedPlayer.arenaHpRevision, 1);
+    var healedSnapshotEvent = waitForEvent(reconnectedSocket, 'arena:snapshot');
+    var healRequestId = crypto.randomUUID();
+    var healedPlayer = await emit(reconnectedSocket, 'arena:heal', {
+      requestId: healRequestId, itemKey: 'apple', lifeId: firstArenaPlayer.arenaLifeId, hpRevision: woundedPlayer.arenaHpRevision
+    });
+    assert.equal(healedPlayer.ok, true);
+    assert.equal(healedPlayer.hp, 85);
+    assert.equal(healedPlayer.healedAmount, 5);
+    assert.equal(healedPlayer.hpRevision, 2);
+    assert.equal(healingStock.has(String(firstUserId) + ':apple'), false);
+    assert.equal((await healedSnapshotEvent).players.find(player => String(player.userId) === String(firstUserId)).hp, 85);
+    assert.deepEqual(await emit(reconnectedSocket, 'arena:heal', {
+      requestId: healRequestId, itemKey: 'apple', lifeId: firstArenaPlayer.arenaLifeId, hpRevision: woundedPlayer.arenaHpRevision
+    }), healedPlayer);
+    healingStock.set(String(firstUserId) + ':apple', 1);
+    var staleHealthRevision = await emit(reconnectedSocket, 'arena:heal', {
+      requestId: crypto.randomUUID(), itemKey: 'apple', lifeId: firstArenaPlayer.arenaLifeId, hpRevision: woundedPlayer.arenaHpRevision
+    });
+    assert.match(staleHealthRevision.error, /health state changed/);
+    assert.equal(healingStock.get(String(firstUserId) + ':apple'), 1);
+    healingStock.set(String(firstUserId) + ':medkit', 1);
+    var oversizedHeal = await emit(reconnectedSocket, 'arena:heal', {
+      requestId: crypto.randomUUID(), itemKey: 'medkit', lifeId: firstArenaPlayer.arenaLifeId, hpRevision: healedPlayer.hpRevision
+    });
+    assert.match(oversizedHeal.error, /missing health/);
+    assert.equal(healingStock.get(String(firstUserId) + ':medkit'), 1);
 
     var hitMissionEvent = waitForEventMatching(reconnectedSocket, 'arena:mission', event => event.eventType === 'arena_hit_confirmed');
     var defeatMissionEvent = waitForEventMatching(reconnectedSocket, 'arena:mission', event => event.eventType === 'arena_player_defeated');

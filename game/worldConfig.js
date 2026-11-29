@@ -5,7 +5,7 @@ var GENERATOR_VERSION = 'cubert-patterns-v2';
 var PLAYER_WIDTH = 20;
 var PLAYER_HEIGHT = 20;
 var RENDER_TYPES = new Set(['rectangle', 'triangle', 'orb', 'station', 'marker']);
-var INTERACTIONS = new Set(['hats', 'wps', 'ms']);
+var INTERACTIONS = new Set(['hats', 'accessories', 'items', 'wps', 'ms']);
 var SCENE_TARGETS = new Set(['arena', 'run']);
 var AUDIO_TYPES = new Set(['sine', 'square', 'sawtooth', 'triangle']);
 var CATEGORY_RENDER_TYPES = {
@@ -206,12 +206,46 @@ function normalizePlacement(row, definition, levelKey) {
   return placement;
 }
 
+function normalizeHealingItems(rows) {
+  if (!Array.isArray(rows)) throw new TypeError('Healing item configuration must be an array.');
+  var keys = new Set();
+  return rows.map(function(row) {
+    var item = {
+      itemKey: row.itemKey,
+      name: row.name,
+      price: number(row.price, 'healing item price'),
+      healAmount: number(row.healAmount, 'healing item heal amount'),
+      sortOrder: number(row.sortOrder, 'healing item sort order'),
+      iconKey: row.iconKey,
+      isActive: booleanValue(row.isActive === undefined ? true : row.isActive),
+      generationEnabled: booleanValue(row.generationEnabled),
+      generationWeight: number(row.generationWeight, 'healing item generation weight')
+    };
+    if (typeof item.itemKey !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(item.itemKey) || keys.has(item.itemKey) ||
+      typeof item.name !== 'string' || !item.name.trim() || item.name.length > 120 || typeof item.iconKey !== 'string' || !/^[a-z0-9-]{1,64}$/.test(item.iconKey) ||
+      !Number.isSafeInteger(item.price) || item.price < 0 || !Number.isSafeInteger(item.healAmount) || item.healAmount < 1 || item.healAmount > 1000 ||
+      !Number.isSafeInteger(item.sortOrder) || item.sortOrder < 0 || item.generationWeight < 0 || item.generationWeight > 10000) {
+      throw new TypeError('Healing item configuration contains an invalid entry.');
+    }
+    keys.add(item.itemKey);
+    return item;
+  }).sort(function(left, right) { return left.sortOrder - right.sortOrder || left.itemKey.localeCompare(right.itemKey); });
+}
+
 function normalizeWorldConfiguration(raw) {
+  var healingItems = normalizeHealingItems(raw.healingItems || []);
   var definitions = new Map();
   (raw.definitions || []).forEach(function(row) {
     var normalized = normalizeDefinition(row);
     if (definitions.has(normalized.objectKey)) throw new TypeError('Duplicate object definition ' + normalized.objectKey + '.');
     definitions.set(normalized.objectKey, normalized);
+  });
+  var healingItemKeys = new Set(healingItems.map(function(item) { return item.itemKey; }));
+  definitions.forEach(function(definition) {
+    var itemKey = definition.properties && definition.properties.healingItemKey;
+    if (itemKey !== undefined && (!healingItemKeys.has(itemKey) || definition.categoryKey !== 'collectible')) {
+      throw new TypeError('Healing pickup definition references an unavailable item.');
+    }
   });
 
   var levelRows = new Map();
@@ -369,6 +403,7 @@ function normalizeWorldConfiguration(raw) {
     levels: levels,
     definitions: Array.from(definitions.values()).sort(function(left, right) { return left.objectKey.localeCompare(right.objectKey); }),
     patterns: patterns,
+    healingItems: healingItems,
     weapons: weapons,
     weaponsByKey: weaponsByKey,
     weaponSettingsByKey: weaponSettingsByKey
@@ -395,9 +430,11 @@ function validateProceduralPattern(pattern, definitions) {
   var chance = number(rules.orbChance, pattern.patternKey + '.orbChance');
   var centerYMin = number(rules.orbCenterYMin, pattern.patternKey + '.orbCenterYMin');
   var centerYMax = number(rules.orbCenterYMax, pattern.patternKey + '.orbCenterYMax');
+  var healingItemChance = rules.healingItemChance === undefined ? 0 : number(rules.healingItemChance, pattern.patternKey + '.healingItemChance');
   if (number(rules.y, pattern.patternKey + '.y') !== 0 || xMin < 0 || xMax < xMin || xMax >= pattern.width || chance < 0 || chance > 1 || centerYMin < 0 || centerYMax < centerYMin) {
     throw new TypeError('Procedural pattern ranges are invalid.');
   }
+  if (healingItemChance < 0 || healingItemChance > 1) throw new TypeError('Procedural healing item chance is invalid.');
   var orb = definitions.get('orb_cyan');
   if (!orb || orb.categoryKey !== 'collectible' || number(rules.orbX, pattern.patternKey + '.orbX') + (orb.width || 0) > pattern.width) {
     throw new TypeError('Procedural orb placement is invalid.');
@@ -440,9 +477,15 @@ async function loadWorldConfiguration(pool) {
   var weaponRows = (await pool.execute(
     'SELECT w.weapon_key AS weaponKey, w.name, w.icon, w.weapon_type AS weaponType, w.damage, w.attack_range AS attackRange, w.cooldown_ticks AS cooldownTicks, w.projectile_speed AS projectileSpeed, w.projectile_count AS projectileCount, w.projectile_color AS projectileColor, w.is_big_projectile AS isBigProjectile, b.max_charges AS maxCharges, b.recharge_ms AS rechargeMs, b.attack_cooldown_ms AS attackCooldownMs, b.effect_duration_ms AS effectDurationMs, b.activation_delay_ms AS activationDelayMs, v.effect_key AS effectKey, v.cosmetic_effect_key AS cosmeticEffectKey, s.sound_key AS soundKey FROM weapons w JOIN weapon_behavior_settings b ON b.weapon_id = w.id JOIN weapon_visual_settings v ON v.weapon_id = w.id JOIN sounds s ON s.id = w.attack_sound_id AND s.is_active = 1 WHERE w.is_active = 1 ORDER BY w.sort_order, w.id'
   ))[0];
+  var healingItemRows = (await pool.execute(
+    'SELECT item_key AS itemKey, name, price, heal_amount AS healAmount, sort_order AS sortOrder, icon_key AS iconKey, is_active AS isActive, generation_enabled AS generationEnabled, generation_weight AS generationWeight FROM healing_items WHERE is_active = 1 ORDER BY sort_order, item_key'
+  ))[0];
+  var healingDefinitionRows = (await pool.execute(
+    'SELECT d.object_key AS objectKey, c.`key` AS categoryKey, d.name AS definitionName, d.description AS definitionDescription, d.render_type AS renderType, d.icon_key AS iconKey, d.color, d.width AS definitionWidth, d.height AS definitionHeight, d.is_solid AS isSolid, d.is_collectible AS isCollectible, d.is_hazard AS isHazard, d.properties_json AS definitionProperties FROM game_object_definitions d JOIN object_categories c ON c.id = d.category_id WHERE c.`key` = \'collectible\' AND JSON_EXTRACT(d.properties_json, \'$.healingItemKey\') IS NOT NULL AND d.is_active = 1 ORDER BY d.object_key'
+  ))[0];
   if (levelRows.length !== 3) throw new TypeError('The active game catalog must contain exactly lobby, arena, and run.');
   var definitionsByKey = new Map();
-  placementRows.concat(patternPlacementRows).forEach(function(row) {
+  placementRows.concat(patternPlacementRows, healingDefinitionRows).forEach(function(row) {
     if (!definitionsByKey.has(row.objectKey)) definitionsByKey.set(row.objectKey, row);
   });
   return normalizeWorldConfiguration({
@@ -452,7 +495,8 @@ async function loadWorldConfiguration(pool) {
     patternPlacements: patternPlacementRows,
     definitions: Array.from(definitionsByKey.values()),
     arenaSettings: arenaSettingsRows[0] || null,
-    weapons: weaponRows
+    weapons: weaponRows,
+    healingItems: healingItemRows
   });
 }
 
